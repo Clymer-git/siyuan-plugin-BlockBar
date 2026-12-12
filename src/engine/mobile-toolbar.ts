@@ -2677,16 +2677,29 @@ const MobileToolbar = (function () {
     }
 
     /* ====================================== 动作：插入图片 or 文件 ========= */
-    /* 单按钮二选一：短按弹出「图片 / 文件」，长按直接走图片（快捷路径）。
-       图片走系统照片选择器（accept 含 application/x-siyuan-image-picker，
-       见 MainActivity#requestsSiyuanImagePicker）；文件走任意文件选择器。 */
+    /* v1.0.2：与思源移动端键盘工具条的三条并列入口**逐条对齐**
+       （siyuan-master app/src/mobile/util/keyboardToolbar.ts:823-825）：
+         · 插入图片       accept="image/*,application/x-siyuan-image-picker" + multiple
+                          → MainActivity#requestsSiyuanImagePicker 走系统照片选择器
+         · 拍照并插入     capture="user"，**不带 accept**
+         · 插入图片或文件 一次点击直接进系统文件管理器，accept 跟随 protyle.options.upload.accept
+       此前「插入图片或文件」自创了「短按弹图片/文件二选一」的二级面板 —— 原生它就是
+       一步直达，面板套面板既不符合原生语义、也让人以为点错了，v1.0.2 删除该分支。 */
     async function actionAsset() {
-        const picked = await showSheet([
-            { name: lang("insertImage", "图片"), icon: iconHTML("image"), kind: "image" },
-            { name: lang("insertAsset", "文件"), icon: iconHTML("file"), kind: "file" }
-        ]);
-        if (!picked || !picked.kind) return;
-        return actionInsert(picked.kind);
+        return actionInsert("any");
+    }
+
+    /* 思源原生只在 protyle.options.upload.accept 有值时才写 accept 属性
+       （keyboardToolbar.ts:825）。插件同样照此办理：为空就不写，交给系统决定；
+       这样用户/第三方插件在本 Protyle 上配置的上传类型限制对快捷工具条同样生效。 */
+    function uploadAccept() {
+        try {
+            const p = getProtyle();
+            const acc = p && (p as any).options && (p as any).options.upload && (p as any).options.upload.accept;
+            return acc ? String(acc) : "";
+        } catch (e) {
+            return "";
+        }
     }
 
     function pickFiles(kind) {
@@ -2695,10 +2708,15 @@ const MobileToolbar = (function () {
             input.type = "file";
             // photo = 直接拉起相机（capture="user"），与官方 Android 端「拍照并插入」一致；
             // 其余情况允许多选
-            if (kind === "photo") input.setAttribute("capture", "user");
-            else input.multiple = true;
-            // application/x-siyuan-image-picker 会让 MainActivity 走系统照片选择器
-            input.accept = kind === "file" ? "*/*" : "image/*,application/x-siyuan-image-picker";
+            if (kind === "photo") {
+                input.setAttribute("capture", "user");
+            } else {
+                input.multiple = true;
+                // application/x-siyuan-image-picker 会让 MainActivity 走系统照片选择器；
+                // 「图片或文件」不加 MIME 白名单，跟随 upload.accept（默认不设）
+                const acc = kind === "image" ? "image/*,application/x-siyuan-image-picker" : uploadAccept();
+                if (acc) input.accept = acc;
+            }
             input.style.position = "fixed";
             input.style.left = "-9999px";
             input.style.opacity = "0";
@@ -4517,6 +4535,36 @@ const MobileToolbar = (function () {
 
     };
 
+    /* builtinId → 思源语言包键。面板与按钮文案优先取**思源官方语言**，
+       与原生键盘工具条 / 斜杠菜单同源；没有对应官方条目的（h1~h6、超级块、
+       图表语言、日期时间等）继续用上面 ACTION_NAMES 的中文兜底。
+       —— v1.0.2：先把「插入」面板与资产三项对齐，这些在原生的 keyboardsToolbar
+       / 斜杠菜单里都有同名条目，切换语言时文案会跟着思源一起变。 */
+    const ACTION_LANG_KEYS = {
+        image: "insertImage", photo: "insertPhoto", asset: "insertAsset",
+        template: "template", widget: "widget", assets: "assets", ref: "ref",
+        embed: "embedBlock", aiWriting: "aiWriting", database: "database",
+        newSubDocRef: "newFileRef", iframe: "insertIframeURL",
+        imgUrl: "insertImgURL", videoUrl: "insertVideoURL", audioUrl: "insertAudioURL",
+        emoji: "emoji", table: "table", mindmap: "mindmap", math: "math", quote: "quote"
+    };
+
+    function canonName(id) {
+        const key = ACTION_LANG_KEYS[id];
+        const official = key ? lang(key, "") : "";
+        return official || ACTION_NAMES[id] || "";
+    }
+
+    /* 只保留 id、不在设置下拉里展示的动作（见 builtinOptions） */
+    const HIDDEN_ACTIONS = { file: true };
+
+    /* v1.0.1 及以前写死进默认预设、并随之存进用户配置的文案。
+       命中即视为「没自定义过」，让位给思源官方文案 —— 否则老用户升级后
+       面板里仍是旧名，和新装用户两套文案。用户自己改过名的（不在此表）不受影响。 */
+    const OLD_DEFAULT_NAMES = {
+        table: "插入表格", newSubDocRef: "新建子文档并引用", iframe: "插入 Iframe 链接"
+    };
+
     /* 动作库里用到的全部图标（spec + 中文名）。
        ── 与「动作」同源 ──────────────────────────────────────────────────────
        直接遍历 ①十个面板预设的全部子项 ②默认按钮，所以这份清单就是
@@ -4553,6 +4601,10 @@ const MobileToolbar = (function () {
         const leaf = [];
         const panel = [];
         Object.keys(ACTION_NAMES).forEach((k) => {
+            /* v1.0.2：`file`（插入文件）与 `asset`（插入图片或文件）对齐后是同一个行为
+               —— 思源原生也没有独立的「插入文件」入口，故从下拉里隐藏，仅保留 id
+               以兼容旧配置里已保存的 `builtinId:"file"`。 */
+            if (HIDDEN_ACTIONS[k]) return;
             if (PANEL_PRESETS[k]) panel.push({ value: k, label: ACTION_NAMES[k] });
             else leaf.push({ value: k, label: ACTION_NAMES[k] });
         });
@@ -4872,8 +4924,11 @@ const MobileToolbar = (function () {
         if (tip) return tip;
         const raw = String(child.name == null ? "" : child.name).trim();
         if (child.type === "builtin") {
-            const canon = ACTION_NAMES[child.builtinId] || "";
-            if (raw && LEGACY_KID_NAMES[child.builtinId] !== raw) return raw;
+            const canon = canonName(child.builtinId);
+            /* 旧默认短名（LEGACY_KID_NAMES）与旧默认全名（OLD_DEFAULT_NAMES）都算
+               「没自定义过」，一律让位给思源官方文案（v1.0.2 对齐原生）。 */
+            if (raw && LEGACY_KID_NAMES[child.builtinId] !== raw &&
+                OLD_DEFAULT_NAMES[child.builtinId] !== raw) return raw;
             return canon || raw || defaultChildName(child);
         }
         return raw || defaultChildName(child);
@@ -5038,7 +5093,8 @@ const MobileToolbar = (function () {
 
     function buttonTitle(def) {
         if (def.tip && def.tip.trim()) return def.tip;
-        if (def.type === "builtin") return ACTION_NAMES[def.builtinId] || def.name || "";
+        /* v1.0.2：内置动作的标题取思源官方文案（canonName），与面板子项同一套规则 */
+        if (def.type === "builtin") return canonName(def.builtinId) || def.name || "";
         if (def.type === "setting") return (settingLabels[def.settingId] || def.name) || "";
         return def.name || "";
     }
@@ -5946,6 +6002,9 @@ const MobileToolbar = (function () {
             /* 把任意图标字符串渲染成与工具条一致的 html（调试 / 自检用） */
             iconHtml: (spec) => buttonIconOf(spec).html,
             itemLabel: itemLabel,
+            /* v1.0.2：动作的官方文案（优先思源语言包，其次 ACTION_NAMES）。
+               设置页的「官方动作行」判定与预览都走它，保证与真机面板一致。 */
+            canonName: canonName,
             /* 顶层按钮的提示文案（tip → 动作规范名 → 自定义名），设置页预览的 title 用 */
             buttonTitle: buttonTitle,
             legacyKidNames: LEGACY_KID_NAMES,
@@ -5994,6 +6053,8 @@ const MobileToolbar = (function () {
         actionIcons: actionIcons,
         actions: ACTIONS,
         actionNames: ACTION_NAMES,
+        /* v1.0.2：动作官方文案（思源语言包优先）；设置页 actionLabel 用它 */
+        canonName: canonName,
         insertDiagnostics: InsertDiagnostics,
         panelPresets: () => JSON.parse(JSON.stringify(PANEL_PRESETS)),
         panelPresetNames: PANEL_PRESET_NAMES,

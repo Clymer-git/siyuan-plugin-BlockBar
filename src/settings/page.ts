@@ -1068,6 +1068,13 @@ export class ButtonSettingsPanel {
     }
 
     private actionLabel(bid?: string): string {
+        /* v1.0.2：优先引擎的官方文案（思源语言包 → ACTION_NAMES 兜底），
+           这样设置页里「官方动作行」判定与真机面板显示完全一致 */
+        const canon: any = (MobileToolbar as any).canonName;
+        if (bid && typeof canon === "function") {
+            const v = canon(bid);
+            if (v) return v;
+        }
         const names: any = (MobileToolbar as any).actionNames || {};
         return (bid && names[bid]) || bid || "";
     }

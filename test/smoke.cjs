@@ -1109,9 +1109,9 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
         check("配置保存写入 version，供后续迁移判断",
             v1.includes("version: PLUGIN_VERSION"));
         const mani = JSON.parse(fs.readFileSync(path.resolve(__dirname, "../plugin.json"), "utf8"));
-        check("清单作者地址为仓库地址、版本为 1.0.1",
+        check("清单作者地址为仓库地址、版本为 1.0.2",
             mani.url === "https://github.com/Clymer-git/siyuan-plugin-BlockBar" &&
-            mani.version === "1.0.1");
+            mani.version === "1.0.2");
         // 集市检查规则：backends/frontends 若含 "all" 则不能再混入具体值
         const mixedAll = ["kernels", "backends", "frontends"].filter((k) =>
             Array.isArray(mani[k]) && mani[k].includes("all") && mani[k].length > 1);
@@ -1126,6 +1126,32 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
         // 插件面向移动端：移动应用 + 移动端浏览器
         check("清单前端限定为移动端（应用 + 浏览器）",
             JSON.stringify(mani.frontends) === JSON.stringify(["mobile", "browser-mobile"]));
+    }
+
+    console.log("[asset 与原生对齐 v1.0.2]");
+    {
+        const et = fs.readFileSync(path.resolve(__dirname, "../src/engine/mobile-toolbar.ts"), "utf8");
+        // ① 「插入图片或文件」不再自创二级面板：直接走一次性通用选择器
+        check("插入图片或文件不再弹二选一面板",
+            /async function actionAsset\(\)\s*\{\s*return actionInsert\("any"\);\s*\}/.test(et) &&
+            !/async function actionAsset\(\)[\s\S]{0,400}showSheet\(/.test(et));
+        // ② 三条入口的 accept / capture 与思源原生 keyboardToolbar.ts:823-825 一致
+        check("插入图片仍走系统照片选择器（accept 含 image-picker）",
+            et.includes('kind === "image" ? "image/*,application/x-siyuan-image-picker"'));
+        check("拍照并插入只带 capture=user，不再限制 accept",
+            /if \(kind === "photo"\) \{\s*input\.setAttribute\("capture", "user"\);\s*\} else \{/.test(et) &&
+            !/kind === "photo"[\s\S]{0,200}input\.accept/.test(et));
+        check("图片或文件的 accept 跟随 protyle.options.upload.accept",
+            /function uploadAccept\(\)[\s\S]{0,300}options\.upload[\s\S]{0,60}\.accept/.test(et));
+        // ③ file 与 asset 等价：从设置下拉隐藏，但保留 id 兼容旧配置
+        check("file 动作隐藏但仍可用",
+            /const HIDDEN_ACTIONS = \{ file: true \}/.test(et) &&
+            et.includes("if (HIDDEN_ACTIONS[k]) return;") &&
+            /file: \(\) => actionInsert\("file"\)/.test(et));
+        // ④ 文案取思源语言包：三条资产入口在官方语言里都有同名条目
+        check("资产三项文案对齐思源语言包",
+            /image: "insertImage", photo: "insertPhoto", asset: "insertAsset"/.test(et) &&
+            /function canonName\(id\)[\s\S]{0,220}lang\(key, ""\)/.test(et));
     }
 
     console.log("[settings entry]");
