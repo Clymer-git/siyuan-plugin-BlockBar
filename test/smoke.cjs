@@ -51,6 +51,7 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
     console.log("[engine]");
     check("引擎导出 boot/destroy", typeof engine.boot === "function" && typeof engine.destroy === "function");
 
+    const nativeBlur = window.HTMLElement.prototype.blur;
     engine.config.forceEnable = true;
     engine.setButtons(engine.defaultButtons());
     engine.boot();
@@ -68,6 +69,14 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
     check("每行 9 个", bar.style.getPropertyValue("--sy-mb-visible") === "9",
         bar.style.getPropertyValue("--sy-mb-visible"));
     check("按钮等宽基准存在", buttons.length > 0 && !!buttons[0].className.includes("sy-mb-btn"));
+    const freshDefaults = engine.defaultButtons();
+    check("首次安装默认 9 个面板且全部启用",
+        freshDefaults.length === 9 && freshDefaults.every((b) => b.enabled !== false),
+        `total=${freshDefaults.length}`);
+    check("默认插入面板取自 PANEL_PRESETS（canonical id，无随机 id）",
+        freshDefaults[2].id === "insert" &&
+        freshDefaults[2].children.map((c) => c.id).join(",") ===
+            "template,widget,assets,ref,embed,ai,database,subDoc,image,photo,asset,iframe,imgUrl,videoUrl,audioUrl,emoji,date,time,datetimePanel");
 
     console.log("[adapters/icons]");
     check("图标来自适配层", engine.icons.table === "iconTable" && engine.icons.heading === "iconH1");
@@ -404,7 +413,7 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
         const guardSrc = fs.readFileSync(path.resolve(__dirname, "../src/engine/mobile-toolbar.ts"), "utf8");
         check("标记监听器装在 window 捕获阶段（早于思源 document 捕获）",
-            /window\.addEventListener\("pointerdown", markNativeCellOwner,\s*\{\s*capture: true/.test(guardSrc));
+            /listenGlobal\(window,\s*"pointerdown", markNativeCellOwner,\s*\{\s*capture: true/.test(guardSrc));
         const guardCss = fs.readFileSync(path.resolve(__dirname, "../src/styles/toolbar.css"), "utf8");
         check("临时标记的 .b3-dialog 布局副作用已用 ID+class 抵消",
             guardCss.includes("#syMobileToolbar.b3-dialog") && guardCss.includes("top: auto"));
@@ -881,7 +890,7 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
         check("焦点切换时立即同步可见性，且不绕过原生锚点等待",
             edSrc.includes("const syncEditorVisibility = () => {") &&
             edSrc.includes("if (destroyed || pendingShow) return;") &&
-            edSrc.includes('document.addEventListener("focusout", syncEditorVisibility, true)'));
+            edSrc.includes('listenGlobal(document, "focusout", syncEditorVisibility, true)'));
         check("showOnlyInEditor 默认开启",
             edSrc.includes("showOnlyInEditor: true,"));
 
@@ -1109,9 +1118,9 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
         check("配置保存写入 version，供后续迁移判断",
             v1.includes("version: PLUGIN_VERSION"));
         const mani = JSON.parse(fs.readFileSync(path.resolve(__dirname, "../plugin.json"), "utf8"));
-        check("清单作者地址为仓库地址、版本为 1.0.2",
+        check("清单作者地址为仓库地址、版本为 1.0.3",
             mani.url === "https://github.com/Clymer-git/siyuan-plugin-BlockBar" &&
-            mani.version === "1.0.2");
+            mani.version === "1.0.3");
         // 集市检查规则：backends/frontends 若含 "all" 则不能再混入具体值
         const mixedAll = ["kernels", "backends", "frontends"].filter((k) =>
             Array.isArray(mani[k]) && mani[k].includes("all") && mani[k].length > 1);
@@ -1154,6 +1163,75 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
             /function canonName\(id\)[\s\S]{0,220}lang\(key, ""\)/.test(et));
     }
 
+    console.log("[v1.0.3 regressions]");
+    {
+        const emptyMigration = engine.migrateButtons([]);
+        check("空工具条配置迁移后仍为空",
+            emptyMigration.buttons.length === 0 && emptyMigration.migrated === "");
+
+        const customized = [{
+            id: "list", name: "我的列表", type: "panel", icon: "iconStar", enabled: true,
+            children: [
+                {id: "ul", name: "自定义无序", type: "builtin", builtinId: "ul", icon: "iconStar", enabled: true},
+                {id: "ol", name: "自定义有序", type: "builtin", builtinId: "ol", icon: "iconStar", enabled: true},
+                {id: "task", name: "自定义任务", type: "builtin", builtinId: "task", icon: "iconStar", enabled: false}
+            ]
+        }];
+        const migrated = engine.migrateButtons(customized);
+        check("旧面板迁移保留自定义名称、图标和开关",
+            migrated.buttons[0].children[0].name === "自定义无序" &&
+            migrated.buttons[0].children[0].icon === "iconStar" &&
+            migrated.buttons[0].children[2].enabled === false);
+        check("旧列表面板只追加缺失的思维导图",
+            migrated.migrated === "panel" && migrated.buttons[0].children.length === 4 &&
+            migrated.buttons[0].children[3].builtinId === "mindmap");
+
+        const paragraph = window.document.querySelector('[data-node-id="p1"]');
+        paragraph.setAttribute("contenteditable", "true");
+        paragraph.tabIndex = 0;
+        paragraph.focus();
+        const nativeInputClick = window.HTMLInputElement.prototype.click;
+        window.HTMLInputElement.prototype.click = function () {
+            this.dispatchEvent(new window.Event("cancel"));
+        };
+        const cancelResult = await Promise.race([
+            engine.actions.image().then(() => "settled"),
+            wait(80).then(() => "pending")
+        ]);
+        window.HTMLInputElement.prototype.click = nativeInputClick;
+        check("取消图片选择器后动作正常结束且不移除正文",
+            cancelResult === "settled" && paragraph.textContent === "正文", cancelResult);
+
+        const previousButtons = JSON.parse(JSON.stringify(engine.getButtons()));
+        let receivedCommand = "";
+        engine.setCommandRunner((command) => { receivedCommand = command; return true; });
+        engine.setButtons([{
+            id: "setting-test", name: "搜索", type: "setting", settingId: "menuSearch",
+            icon: "iconSearch", tip: "", enabled: true
+        }]);
+        const settingButton = bar.querySelector(".sy-mb-btn");
+        settingButton.dispatchEvent(new window.MouseEvent("mouseup", {bubbles: true, cancelable: true, button: 0}));
+        check("设置动作通过注入的 globalCommand 适配器执行", receivedCommand === "globalSearch", receivedCommand);
+        engine.setCommandRunner(null);
+        engine.setButtons(previousButtons);
+        paragraph.removeAttribute("contenteditable");
+
+        const settingsSource = fs.readFileSync(path.resolve(__dirname, "../src/settings/page.ts"), "utf8");
+        check("移动端导出复用 SDK 且不覆盖宿主全局回调",
+            settingsSource.includes("saveExportFile(assetRel)") &&
+            !settingsSource.includes("handleSaveExportFileResult"));
+        check("文本粘贴导入已移除，配置区只在导出失败时创建",
+            !settingsSource.includes("private doImport(") &&
+            !settingsSource.includes('this.t("applyImport"') &&
+            !settingsSource.includes("this.jsonEl.classList.remove") &&
+            settingsSource.includes("private showConfigFallback(text: string)") &&
+            settingsSource.includes("this.jsonEl.readOnly = true"));
+        const entrySource = fs.readFileSync(path.resolve(__dirname, "../src/index.ts"), "utf8");
+        check("已有配置加载路径仍执行旧默认迁移（保留原有升级体验）",
+            entrySource.includes("(MobileToolbar as any).migrateButtons") &&
+            entrySource.includes("migrated.migrated"));
+    }
+
     console.log("[settings entry]");
     engine.setSettingsEntry(true);
     await wait(60);
@@ -1163,6 +1241,19 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
     engine.destroy();
     await wait(60);
     check("卸载后无残留", !window.document.getElementById("syMobileToolbar"));
+    check("卸载恢复原生 blur", window.HTMLElement.prototype.blur === nativeBlur);
+    check("卸载清理根节点几何变量",
+        !window.document.documentElement.style.getPropertyValue("--sy-mb-offset") &&
+        !window.document.documentElement.style.getPropertyValue("--sy-mb-panel-z"));
+    const afterDestroy = window.document.querySelector('[data-node-id="p1"]');
+    afterDestroy.setAttribute("contenteditable", "true");
+    afterDestroy.tabIndex = 0;
+    afterDestroy.focus();
+    afterDestroy.blur();
+    afterDestroy.dispatchEvent(new window.FocusEvent("focusout", {bubbles: true, relatedTarget: null}));
+    await wait(30);
+    check("卸载后失焦不再被旧监听器抢回", window.document.activeElement !== afterDestroy,
+        String(window.document.activeElement && window.document.activeElement.tagName));
 
     try { fs.unlinkSync(bundle); } catch (e) { /* ignore */ }
     console.log(failed ? `\n${failed} 项失败` : "\n全部通过");

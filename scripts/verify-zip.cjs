@@ -2,7 +2,7 @@
 const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
-const JSZip = require("F:/WorkBuddy Workspace/math-keyboard/siyuan-plugin-math-keyboard/node_modules/jszip");
+const JSZip = require("jszip");
 
 const ROOT = path.resolve(__dirname, "..");
 const ZIP = path.join(ROOT, "package.zip");

@@ -8,7 +8,7 @@
  *   · 面板类型按钮可在展开区里继续编辑「面板内容」子按钮，子按钮同样可拖拽排序。
  *   · 类型选择用分段按钮（大点区），内置动作用原生 select（手机端会弹系统选择器）。
  */
-import { Dialog, confirm, showMessage, getFrontend } from "siyuan";
+import { Dialog, confirm, showMessage, getFrontend, saveExportFile } from "siyuan";
 import MobileToolbar from "../engine/mobile-toolbar";
 import {InsertDiagnostics} from "../engine/insert-diagnostics";
 import "../styles/settings.css";
@@ -239,7 +239,7 @@ export class ButtonSettingsPanel {
     private maxIcons = MAX_VISIBLE;
     private root: HTMLDivElement;
     private listEl: HTMLDivElement;
-    private jsonEl: HTMLTextAreaElement;
+    private jsonEl: HTMLTextAreaElement | null = null;
     /** 顶部统计行 */
     private statEl: HTMLDivElement;
     /** 工具条实时预览（v0.8.8）：标题下方、统计行上方，外形与编辑器里的真实工具条一致 */
@@ -261,6 +261,7 @@ export class ButtonSettingsPanel {
     private pinEl: HTMLDivElement;
     /** v0.8.22：盯着吸顶头高度的 ResizeObserver（不支持的环境为 null，走 render 后重量） */
     private stickyRO: any = null;
+    private previewRubberBound = false;
     /** v0.8.67：正在拖拽排序 —— 橡皮筋与滚动接管都要让位，否则手指一动页面就跟着滑 */
     private dragActive = false;
     /** 动作 id → 图标 id 的缓存（从面板预设与默认按钮推导，供动作库网格显示图标） */
@@ -400,19 +401,6 @@ export class ButtonSettingsPanel {
         this.listEl = h("div", "sy-mb-set__list");
         this.root.appendChild(this.listEl);
 
-        /* 导入导出 JSON */
-        this.jsonEl = h("textarea", "sy-mb-set__json b3-text-field fn__none") as HTMLTextAreaElement;
-        this.jsonEl.rows = 6;
-        this.jsonEl.spellcheck = false;
-        this.jsonEl.placeholder = this.t("jsonPlaceholder", "粘贴按钮配置 JSON 后点「导入并应用」，或点「导出」复制当前配置");
-        this.root.appendChild(this.jsonEl);
-
-        const applyRow = h("div", "sy-mb-set__bar sy-mb-set__bar--foot fn__none");
-        const applyBtn = this.toolBtn(this.t("applyImport", "导入并应用"), () => this.doImport());
-        applyRow.appendChild(h("div", "fn__flex-1"));
-        applyRow.appendChild(applyBtn);
-        applyRow.classList.add("sy-mb-set__json-foot");
-        this.root.appendChild(applyRow);
     }
 
     /* ---------------------------------------------------------- 更多设置二级页 */
@@ -534,9 +522,6 @@ export class ButtonSettingsPanel {
         entrySw.setAttribute("aria-label", this.t("showSettingsEntry", "在工具栏末尾显示设置入口"));
         entrySw.addEventListener("change", () => {
             this.settingsEntry = entrySw.checked;
-            /* 立即热生效：引擎增删齿轮层；预览同步（不整页 render，保住编辑焦点） */
-            const mt = MobileToolbar as any;
-            if (mt.setSettingsEntry) mt.setSettingsEntry(this.settingsEntry);
             this.renderPreview();
         });
         this.entryRow.appendChild(entrySw);
@@ -789,6 +774,25 @@ export class ButtonSettingsPanel {
         this.bindPreviewRubber();
     }
 
+    destroy() {
+        if (this.editor) {
+            const session = this.editor;
+            this.editor = null;
+            try { session.dialog.destroy(); } catch (e) { /* 忽略 */ }
+        }
+        if (this.moreDlg) {
+            const dialog = this.moreDlg;
+            this.moreDlg = null;
+            try { dialog.destroy(); } catch (e) { /* 忽略 */ }
+        }
+        if (this.diagnosticsUI) this.diagnosticsUI.destroy();
+        this.diagnosticsUI = null;
+        if (this.stickyRO) this.stickyRO.disconnect();
+        this.stickyRO = null;
+        this.dragActive = false;
+        document.body?.classList.remove("sy-mb-set--dragging");
+    }
+
     /** v0.8.57：设置页纵向橡皮筋（iOS 同款触底回弹）。
      *  与编辑器工具条的横向橡皮筋同思路：仅在原生滚动已到顶/底、用户继续往同方向拉时才接管
      *  （纯视觉 translateY，不碰原生滚动、不新造滚动层、不碰 sticky 测量）；中间的常规滚动
@@ -890,7 +894,8 @@ export class ButtonSettingsPanel {
        关掉原生端点反弹，避免与我们的橡皮筋叠加成双弹。 */
     private bindPreviewRubber() {
         const bar = this.pvBar;
-        if (!bar) return;
+        if (!bar || this.previewRubberBound) return;
+        this.previewRubberBound = true;
         let sx = 0, sy = 0, baseLeft = 0, armed = false, panning = false, mode = 0;
         const maxScroll = () => Math.max(0, bar.scrollWidth - bar.clientWidth);
         const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
@@ -2386,7 +2391,7 @@ export class ButtonSettingsPanel {
     private onBarAct(act: string) {
         if (act === "reset") {
             confirm(this.t("restoreDefault", "恢复默认"),
-                this.t("resetConfirm", "将丢弃当前配置并恢复为内置九个按钮（含面板内容），确定继续？"),
+                this.t("resetConfirm", "将丢弃当前按钮配置并恢复为内置默认配置（含面板内容），确定继续？"),
                 () => {
                     const mt = MobileToolbar as any;
                     const defs: IButtonConfig[] = mt.defaultButtons ? mt.defaultButtons() : [];
@@ -2398,11 +2403,6 @@ export class ButtonSettingsPanel {
         } else if (act === "export") {
             const cfg = this.buildConfigObject();
             const text = JSON.stringify(cfg, null, 2);
-            /* 仍写进 textarea：保留手动复制 / 测试读取的能力 */
-            this.jsonEl.value = text;
-            this.jsonEl.classList.remove("fn__none");
-            const foot = this.root.querySelector(".sy-mb-set__json-foot") as HTMLElement | null;
-            if (foot) foot.classList.remove("fn__none");
             const base = "mobile-toolbar-config-" + this.stamp() + ".json";
             if (this.isDesktopFrontend()) {
                 /* 桌面端：唤起系统文件管理器（原生「另存为」对话框），默认落在下载文件夹，
@@ -2421,31 +2421,25 @@ export class ButtonSettingsPanel {
                         if (rel) {
                             showMessage(this.t("exportedFile", "配置已导出为文件：") + rel, 4000);
                         } else {
-                            showMessage(this.t("exportFallback", "已生成配置文本，请手动复制上方文本框内容"), 4000, "error");
+                            this.showConfigFallback(text);
                         }
                     });
                 }
             } else {
-                /* v0.8.66 移动端：改走思源 App 的原生导出桥。
-                   思源 Android 端在 WebView 注入 JSAndroid.saveExportFileV2(url, requestID)，
-                   iOS 端暴露 webkit.messageHandlers.saveExportFileV2——原生层会弹出系统
-                   「另存为」对话框（ACTION_CREATE_DOCUMENT，默认下载文件夹，系统自动
-                   记住上次选择的目录），把文件复制到用户自选位置后经
-                   window.handleSaveExportFileResult(requestID, json) 回传结果。
-                   原生导出租约只认工作区 assets 相对路径（内核 AcquireExportArtifactLease
-                   解析 assets/ 到 data/assets/），因此先把配置临时 putFile 进 data/assets/，
-                   保存流程结束（成功/取消/失败）后立即删除临时文件。 */
-                const fired = this.exportViaMobileBridge(base, text);
+                /* 移动端通过思源 saveExportFile SDK 唤起系统保存对话框。
+                   原生租约使用工作区 assets 相对路径，因此先把配置临时 putFile 进
+                   data/assets/，保存流程结束后删除临时文件。 */
+                const fired = this.exportViaHost(base, text);
                 if (!fired) {
-                    /* 无原生桥（旧版 App / 鸿蒙等）：降级为写入工作区存储目录 */
+                    /* SDK 初始化失败时降级为写入工作区存储目录 */
                     this.downloadConfig(text).then((rel) => {
                         if (rel) {
                             showMessage(this.t("exportedFile", "配置已导出为文件：") + rel, 4000);
                         } else {
-                            showMessage(this.t("exportFallback", "已生成配置文本，请手动复制上方文本框内容"), 4000, "error");
+                            this.showConfigFallback(text);
                         }
                     }).catch(() => {
-                        showMessage(this.t("exportFallback", "已生成配置文本，请手动复制上方文本框内容"), 4000, "error");
+                        this.showConfigFallback(text);
                     });
                 }
             }
@@ -2537,79 +2531,42 @@ export class ButtonSettingsPanel {
         return "" + d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) + "-" + p(d.getHours()) + p(d.getMinutes());
     }
 
-    /** 进行中的移动端原生导出：requestID -> assets 相对路径（保存结束后用于删除临时文件） */
-    private mobileExports: Map<string, string> | null = null;
-
-    /** v0.8.66 移动端导出：经思源 App 原生导出桥唤起系统「另存为」对话框。
-       流程：① 把配置临时写入工作区 data/assets/<name>.json（原生租约只认 assets/ 路径）；
-       ② 调 JSAndroid.saveExportFileV2(iOS: webkit.messageHandlers) 传 assets 相对路径 +
-       requestID；③ 原生弹 ACTION_CREATE_DOCUMENT（默认下载文件夹、系统记住上次目录），
-       复制完成后回调 window.handleSaveExportFileResult(requestID, json)；
-       ④ 收到结果后删除 assets 里的临时文件并 toast 结果。
-       返回 false 表示当前环境没有原生桥（由调用方降级到 putFile 存储目录方案）。 */
-    private exportViaMobileBridge(fileName: string, text: string): boolean {
+    /** 移动端导出复用思源 SDK，由宿主统一分发原生回调。 */
+    private exportViaHost(fileName: string, text: string): boolean {
         try {
-            const w = window as any;
-            const jsAndroid = w.JSAndroid;
-            const iosHandler = (w.webkit && w.webkit.messageHandlers && w.webkit.messageHandlers.saveExportFileV2) || null;
-            const isAndroid = !!(jsAndroid && typeof jsAndroid.saveExportFileV2 === "function");
-            if (!isAndroid && !iosHandler) return false;
+            const assetRel = "assets/" + fileName;
+            let created = false;
             const blob = new Blob([text], { type: "application/json" });
             const fd = new FormData();
-            fd.append("path", "data/assets/" + fileName);
+            fd.append("path", "data/" + assetRel);
             fd.append("isDir", "false");
             fd.append("modTime", String(Date.now()));
             fd.append("file", blob, fileName);
             fetch("/api/file/putFile", { method: "POST", body: fd })
                 .then((res) => res.json().catch(() => null))
-                .then((json) => {
+                .then(async (json) => {
                     if (!json || json.code !== 0) throw new Error((json && json.msg) || "putFile failed");
-                    const requestID = "sy-mb-export-" + Date.now() + "-" + Math.floor(Math.random() * 1000000);
-                    this.trackMobileExport(requestID, "assets/" + fileName);
-                    if (isAndroid) {
-                        jsAndroid.saveExportFileV2("assets/" + fileName, requestID);
-                    } else {
-                        iosHandler.postMessage({ uri: "assets/" + fileName, requestID });
-                    }
+                    created = true;
+                    const result: any = await saveExportFile(assetRel);
+                    if (result && result.status === "canceled") return;
+                    if (result && result.status === "error") throw new Error(result.message || "export failed");
+                    showMessage(this.t("exportSaved", "已保存到所选位置：") + ((result && result.name) || fileName), 5000);
                 })
                 .catch(() => {
-                    showMessage(this.t("exportFallback", "已生成配置文本，请手动复制上方文本框内容"), 4000, "error");
+                    this.showConfigFallback(text);
+                })
+                .finally(() => {
+                    if (!created) return;
+                    fetch("/api/file/removeFile", {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({ path: "/" + assetRel })
+                    }).catch(() => { /* 清理失败不影响主流程 */ });
                 });
             return true;
         } catch (e) {
             return false;
         }
-    }
-
-    /** 登记（并安装一次全局回调）一个进行中的原生导出：收到原生结果后删除
-       assets 临时文件并提示。原生层保证一定回调（用户取消也会回 canceled），
-       故不做超时兜底；仅在思源进程被杀死等极端情况会残留一个临时 json，
-       下次导出会正常覆盖使用新的临时文件，不影响功能。 */
-    private trackMobileExport(requestID: string, assetRel: string) {
-        const w = window as any;
-        if (!this.mobileExports) {
-            this.mobileExports = new Map<string, string>();
-            w.handleSaveExportFileResult = (id: string, payload: string) => {
-                try {
-                    const info = JSON.parse(payload || "{}");
-                    const entry = this.mobileExports && this.mobileExports.get(id);
-                    if (!entry) return;
-                    this.mobileExports.delete(id);
-                    /* 保存流程已结束，清理工作区 assets 中的临时导出文件（fire-and-forget） */
-                    fetch("/api/file/removeFile", {
-                        method: "POST",
-                        headers: { "Content-Type": "application/json" },
-                        body: JSON.stringify({ path: "/" + entry })
-                    }).catch(() => { /* 清理失败不影响主流程 */ });
-                    if (info && info.status === "success") {
-                        showMessage(this.t("exportSaved", "已保存到所选位置：") + (info.name || ""), 5000);
-                    } else if (info && info.status !== "canceled") {
-                        showMessage(this.t("exportFailed", "导出未完成，请重试"), 4000, "error");
-                    }
-                } catch (e) { /* ignore */ }
-            };
-        }
-        this.mobileExports.set(requestID, assetRel);
     }
 
     /** 打开系统文件管理器选择配置文件（<input type=file>），读取后直接导入应用。
@@ -2644,8 +2601,7 @@ export class ButtonSettingsPanel {
         this.fileInput.click();
     }
 
-    /** 把已解析的对象（裸数组 / 扁平对象 / 带 schema 的新格式都认）洗成合法配置并应用。
-       抽出来供「文本导入（导入并应用）」与「文件导入」共用，避免两套解析逻辑漂移。 */
+    /** 把文件中的裸数组、扁平对象或带 schema 的配置洗成合法按钮列表。 */
     private applyParsed(parsed: any) {
         let clean: IButtonConfig[] | null = null;
         let settingsEntry: boolean | null = null;
@@ -2673,15 +2629,42 @@ export class ButtonSettingsPanel {
         showMessage(this.t("imported", "已导入 ") + clean.length + this.t("imported2", " 个按钮，记得点保存生效"));
     }
 
-    private doImport() {
-        let parsed: any = null;
-        try {
-            parsed = JSON.parse(this.jsonEl.value);
-        } catch (e) {
-            showMessage(this.t("jsonError", "JSON 解析失败：") + (e && (e as Error).message), 4000, "error");
-            return;
+    private showConfigFallback(text: string) {
+        if (!this.jsonEl) {
+            this.jsonEl = h("textarea", "sy-mb-set__json b3-text-field") as HTMLTextAreaElement;
+            this.jsonEl.rows = 6;
+            this.jsonEl.readOnly = true;
+            this.jsonEl.spellcheck = false;
+            this.jsonEl.setAttribute("aria-label", this.t("exportConfig", "导出"));
+            this.root.appendChild(this.jsonEl);
+
+            const row = h("div", "sy-mb-set__bar sy-mb-set__bar--foot sy-mb-set__json-foot");
+            row.appendChild(h("div", "fn__flex-1"));
+            const copyBtn = this.toolBtn(this.t("copyConfig", "复制配置"), async () => {
+                const area = this.jsonEl;
+                if (!area) return;
+                let copied = false;
+                try {
+                    if (navigator.clipboard && navigator.clipboard.writeText) {
+                        await navigator.clipboard.writeText(area.value);
+                        copied = true;
+                    }
+                } catch (e) { /* 使用兼容路径 */ }
+                if (!copied) {
+                    area.focus();
+                    area.select();
+                    try { copied = document.execCommand("copy"); } catch (e) { /* 保留选区供手动复制 */ }
+                }
+                showMessage(copied
+                    ? this.t("configCopied", "配置已复制")
+                    : this.t("copyConfigFailed", "自动复制失败，请手动复制选中的配置"),
+                4000, copied ? "info" : "error");
+            });
+            row.appendChild(copyBtn);
+            this.root.appendChild(row);
         }
-        this.applyParsed(parsed);
+        this.jsonEl.value = text;
+        showMessage(this.t("exportFallback", "导出失败，请复制下方配置文本"), 5000, "error");
     }
 
     /* ---------------------------------------------------------- 图标选择器 */

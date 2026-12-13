@@ -4,6 +4,7 @@ import {
     Dialog,
     getFrontend,
     getAllEditor,
+    globalCommand,
     showMessage,
 } from "siyuan";
 /* v0.8.78：siyuan 的类型声明没有再导出 Protyle，但运行时 API 对象里有（与内部
@@ -41,16 +42,25 @@ export default class MobileToolbarPlugin extends Plugin {
     private mobileDialog: any = null;
     /** v0.8.78：Protyle.prototype.init 只包一次 */
     private protyleCaptureInstalled = false;
+    private protyleProto: any = null;
+    private protyleOriginalInit: any = null;
+    private protyleWrappedInit: any = null;
+    private registerProtyleBridge: any = null;
+    private openSettingBridge: any = null;
+    private bootTimer: any = null;
+    private unloaded = false;
 
     async onload() {
+        this.unloaded = false;
         const frontEnd = getFrontend();
         this.isMobile = frontEnd === "mobile" || frontEnd === "browser-mobile";
 
         // 工具栏末尾「设置入口」齿轮的跳转桥接 —— 引擎不认识插件实例，
         // 只能通过这个全局函数调回 this.openSetting()。
-        (window as any).__syMbOpenSetting = () => this.openSetting();
+        this.openSettingBridge = () => this.openSetting();
+        (window as any).__syMbOpenSetting = this.openSettingBridge;
 
-        // 1. 读取自定义按钮配置（读不到就回退到内置九个按钮）
+        // 1. 读取自定义按钮配置；只有首次安装或配置缺失时使用内置默认配置
         //    显示上限固定 9 个：历史配置里存过的 maxIcons 一律忽略，
         //    调大会把工具条压扁且不出现横向滑动，与本插件的约定不符。
         const maxIcons = 9;
@@ -131,11 +141,15 @@ export default class MobileToolbarPlugin extends Plugin {
             if (typeof getAllEditor === "function") {
                 MobileToolbar.setEditorsProvider(getAllEditor);
             }
+            MobileToolbar.setCommandRunner((command: string) => globalCommand(command, this.app));
             MobileToolbar.boot();
 
             // 布局就绪后补一次：部分机型首帧 body / .protyle-wysiwyg 还没挂上，
             // boot() 内部有重试与幂等保护，重复调用不会建出第二根工具条。
-            setTimeout(() => MobileToolbar.boot(), 600);
+            this.bootTimer = setTimeout(() => {
+                this.bootTimer = null;
+                if (!this.unloaded) MobileToolbar.boot();
+            }, 600);
             console.log(`[${this.name}] ${this.t("helloPlugin", "移动端快捷工具栏已加载")}`);
         }
 
@@ -159,7 +173,7 @@ export default class MobileToolbarPlugin extends Plugin {
     }
 
     onLayoutReady() {
-        if (!this.isMobile) {
+        if (this.unloaded || !this.isMobile) {
             return;
         }
         MobileToolbar.boot();
@@ -178,7 +192,8 @@ export default class MobileToolbarPlugin extends Plugin {
         const w = window as any;
         /* 每次加载都更新转发目标。这样热更新 / 重启用插件后，已存在的包装
            也会登记到当前引擎，而不是继续写入已卸载版本的旧 Map。 */
-        w.__syMbRegisterProtyle = (protyle: any) => MobileToolbar.registerProtyle(protyle);
+        this.registerProtyleBridge = (protyle: any) => MobileToolbar.registerProtyle(protyle);
+        w.__syMbRegisterProtyle = this.registerProtyleBridge;
         if (this.protyleCaptureInstalled) {
             InsertDiagnostics.trace("capture.skip", {reason: "current-plugin-already-installed"});
             return;
@@ -199,7 +214,7 @@ export default class MobileToolbarPlugin extends Plugin {
                 return;
             }
             const origInit = proto.init;
-            proto.init = function (this: any, ...args: any[]) {
+            const wrapped = function (this: any, ...args: any[]) {
                 const result = origInit.apply(this, args);
                 /* 必须等原 init 完成：wysiwyg 是在 init 内创建的。经全局桥转发，
                    避免旧版本标记导致新引擎永远收不到登记。 */
@@ -209,6 +224,10 @@ export default class MobileToolbarPlugin extends Plugin {
                 } catch (e) { /* 登记失败不影响编辑器本身 */ }
                 return result;
             };
+            proto.init = wrapped;
+            this.protyleProto = proto;
+            this.protyleOriginalInit = origInit;
+            this.protyleWrappedInit = wrapped;
             proto.__syMobileToolbarCapture = true;
             proto.__syMbCaptureBridgeV1 = true;
             this.protyleCaptureInstalled = true;
@@ -217,6 +236,23 @@ export default class MobileToolbarPlugin extends Plugin {
             InsertDiagnostics.error("capture.error", e);
             console.warn(`[${this.name}] protyle capture unavailable:`, e);
         }
+    }
+
+    private restoreProtyleCapture() {
+        const w = window as any;
+        if (this.registerProtyleBridge && w.__syMbRegisterProtyle === this.registerProtyleBridge) {
+            delete w.__syMbRegisterProtyle;
+        }
+        this.registerProtyleBridge = null;
+        if (this.protyleProto && this.protyleProto.init === this.protyleWrappedInit) {
+            this.protyleProto.init = this.protyleOriginalInit;
+            delete this.protyleProto.__syMobileToolbarCapture;
+            delete this.protyleProto.__syMbCaptureBridgeV1;
+        }
+        this.protyleProto = null;
+        this.protyleOriginalInit = null;
+        this.protyleWrappedInit = null;
+        this.protyleCaptureInstalled = false;
     }
 
     /** 配置保存后立即生效，无需重启插件 */
@@ -253,6 +289,7 @@ export default class MobileToolbarPlugin extends Plugin {
         }
         // 每次打开都同步一次当前生效的配置，避免多处修改后面板显示过期
         this.panel.setConfig(MobileToolbar.getButtons() as IButtonConfig[]);
+        this.panel.setSettingsEntry(MobileToolbar.config.settingsEntry);
         if (this.isMobile) {
             /* 挂载之后再补几拍量高（弹窗动画 / 字体图标加载还可能再改一次高度） */
             this.panel.onMounted();
@@ -356,18 +393,13 @@ export default class MobileToolbarPlugin extends Plugin {
         contentEl.style.boxSizing = "border-box";
         contentEl.appendChild(wrap);
 
-        // 丢弃未保存的修改：把面板回灌成当前生效配置
-        const discardAndClose = () => {
-            this.mobileDialog = null;
-            this.panel.setConfig(MobileToolbar.getButtons() as IButtonConfig[]);
-            dlg.destroy();
-        };
         // 右上角 X（思源直接调 destroy）也视为取消
         const origDestroy = dlg.destroy.bind(dlg);
         dlg.destroy = () => {
             if (this.mobileDialog === dlg) {
                 this.mobileDialog = null;
                 this.panel.setConfig(MobileToolbar.getButtons() as IButtonConfig[]);
+                this.panel.setSettingsEntry(MobileToolbar.config.settingsEntry);
             }
             origDestroy();
         };
@@ -423,19 +455,34 @@ export default class MobileToolbarPlugin extends Plugin {
         if (typeof requestAnimationFrame === "function") requestAnimationFrame(apply);
     }
 
-    onunload() {
+    private cleanup() {
+        this.unloaded = true;
+        if (this.bootTimer) {
+            clearTimeout(this.bootTimer);
+            this.bootTimer = null;
+        }
         if (this.mobileDialog) {
             const d = this.mobileDialog;
             this.mobileDialog = null;
             try { d.destroy(); } catch (e) { /* 卸载时忽略销毁异常 */ }
         }
-        delete (window as any).__syMbOpenSetting;
+        if (this.panel) this.panel.destroy();
+        const w = window as any;
+        if (this.openSettingBridge && w.__syMbOpenSetting === this.openSettingBridge) {
+            delete w.__syMbOpenSetting;
+        }
+        this.openSettingBridge = null;
+        this.restoreProtyleCapture();
         MobileToolbar.destroy();
+    }
+
+    onunload() {
+        this.cleanup();
         console.log(`[${this.name}] ${this.t("byePlugin", "移动端快捷工具栏已卸载")}`);
     }
 
     uninstall() {
-        MobileToolbar.destroy();
+        this.cleanup();
     }
 
     /** 取 i18n 文案，缺失时用中文兜底 */

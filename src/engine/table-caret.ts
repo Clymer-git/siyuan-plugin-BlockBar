@@ -10,19 +10,6 @@
 
 export function createTableCaret() {
 
-    /** 单元格在其所在行里的「列号」（colspan 累计），找不到返回 -1 */
-    function cellColIndex(td) {
-        if (!td || !td.parentElement) return -1;
-        const kids = td.parentElement.children;
-        let idx = 0;
-        for (let i = 0; i < kids.length; i++) {
-            if (kids[i] === td) return idx;
-            const span = parseInt(kids[i].getAttribute("colspan") || "1", 10);
-            idx += (isFinite(span) && span > 0) ? span : 1;
-        }
-        return -1;
-    }
-
     function placeCaretIn(cell) {
         if (!cell) return;
         try {
@@ -52,7 +39,7 @@ export function createTableCaret() {
         let row = -1;
         for (let i = 0; i < rows.length; i++) { if (rows[i] === tr) { row = i; break; } }
         if (row < 0) return;
-        lastTableCaret = { id: id, row: row, col: cellColIndex(cell), at: Date.now() };
+        lastTableCaret = { id: id, row: row, col: cell.cellIndex, at: Date.now() };
     }
 
     function tableCaretCell() {
@@ -81,7 +68,6 @@ export function createTableCaret() {
     }
 
     return {
-        cellColIndex,
         placeCaretIn,
         rememberTableCaret,
         tableCaretCell,

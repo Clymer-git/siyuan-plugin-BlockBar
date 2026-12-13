@@ -101,6 +101,15 @@ const MobileToolbar = (function () {
     let mo = null;              // MutationObserver 句柄（destroy 时 disconnect）
     let lastNativeMenuOpen = false;  // v0.8.49：上一次 native .b3-menu 开合状态（用于精准驱动可见性）
     const intervals = [];       // 所有 setInterval 句柄（destroy 时清理）
+    let lifecycleAbort: AbortController | null = null;
+    let originalBlur: typeof HTMLElement.prototype.blur | null = null;
+    let guardedBlur: typeof HTMLElement.prototype.blur | null = null;
+
+    function listenGlobal(target, type, listener, options?) {
+        const opts = Object.assign({}, options || {});
+        if (lifecycleAbort) opts.signal = lifecycleAbort.signal;
+        target.addEventListener(type, listener, opts);
+    }
 
     /* ======================================================== 配置 ========= */
     /* 工具条「可见按钮数」上限，固定 9。
@@ -306,6 +315,7 @@ const MobileToolbar = (function () {
     let lastBlockIdAt = 0;
     let wysCache = null;         // .protyle-wysiwyg 缓存，断链后自动重查
     const origToolbarFns = {};
+    const wrappedToolbarFns = {};
 
     /* v9 底栏扫描缓存：全树扫描开销大，改为「脏标记 + 最小间隔」节流 */
     let scanDirty = true;        // DOM 已变化，扫描结果待刷新
@@ -573,6 +583,7 @@ const MobileToolbar = (function () {
     }
 
     function registerProtyle(protyle) {
+        if (destroyed) return;
         try {
             if (!protyle || !protyle.wysiwyg || !protyle.wysiwyg.element) {
                 InsertDiagnostics.trace("register.skip", {
@@ -602,8 +613,12 @@ const MobileToolbar = (function () {
     /* getAllEditor() 的兜底通道（老版本 / 其它场景）：它返回的可能是 Editor 模型
        （带 .protyle），也可能直接是 Protyle，这里两种都认。 */
     let editorsProvider = null;
+    let commandRunner = null;
     function setEditorsProvider(fn) {
         editorsProvider = typeof fn === "function" ? fn : null;
+    }
+    function setCommandRunner(fn) {
+        commandRunner = typeof fn === "function" ? fn : null;
     }
 
     /* getAllEditor() 在 3.8.x 返回的是带 .protyle 的 Editor 模型，
@@ -1145,13 +1160,17 @@ const MobileToolbar = (function () {
         if (!(HTMLElement.prototype.blur as any).__syGuard) {
             const origBlur = HTMLElement.prototype.blur;
             const guarded = function () {
-                if (guardOn() && isEditableEl(this)) {
+                if (!destroyed && guardOn() && isEditableEl(this)) {
                     return;                       // 焦点不许掉
                 }
                 return origBlur.apply(this, arguments);
             };
             (guarded as any).__syGuard = true;
-            try { HTMLElement.prototype.blur = guarded; } catch (e) { /* ignore */ }
+            try {
+                HTMLElement.prototype.blur = guarded;
+                originalBlur = origBlur;
+                guardedBlur = guarded;
+            } catch (e) { /* ignore */ }
         }
         /* ② focusout 兜底 —— v0.8.29 放宽成**无条件**救回。
            日志实证：焦点是在用户摸到工具条**之前 34ms** 自己掉的
@@ -1159,11 +1178,13 @@ const MobileToolbar = (function () {
            也没人摸工具条，guardOn() 为假 → 旧版直接放弃 → 键盘必收。
            所以改成：只要焦点从可编辑元素掉了，就在同一个微任务里救回；
            只有下面几种「用户确实改道了」的情况才让路。 */
-        document.addEventListener("focusout", (ev) => {
+        listenGlobal(document, "focusout", (ev) => {
+            if (destroyed) return;
             const t = ev.target;
             if (!isEditableEl(t)) return;
             const gone = t.isConnected === false;
             Promise.resolve().then(() => {
+                if (destroyed) return;
                 if (Date.now() < focusGuardUntil) return;        // 主动收键盘 / 跳设置页
                 /* v0.8.69：手指正按在表格列宽线上（触控调宽）= 用户要收起键盘，
                    别再叫回来 —— 与思源 Android 端一致。 */
@@ -1317,13 +1338,13 @@ const MobileToolbar = (function () {
             });
         }, true);
         /* 平时就把输入点记下来，等焦点 + 选区一起掉光时才捞得回来 */
-        document.addEventListener("focusin", () => { rememberEditable(); }, true);
-        document.addEventListener("selectionchange", () => { rememberEditable(); }, true);
+        listenGlobal(document, "focusin", () => { rememberEditable(); }, true);
+        listenGlobal(document, "selectionchange", () => { rememberEditable(); }, true);
         /* v0.8.36：记下「工具条/浮层以外的最后一次触摸」—— 点段落、点空白、
            点官方工具栏的收起键都算。随后 600ms 内的 focusout 是这次触摸的意图
            （移光标 / 收键盘），守卫不许救（见 outside-touch-skip）。
            捕获阶段 + 触摸伊始就记，保证早于任何 focusout。 */
-        document.addEventListener("touchstart", (ev) => {
+        listenGlobal(document, "touchstart", (ev) => {
             const t = ev.target;
             if (t && t.nodeType === 1 && t.closest &&
                 (t.closest("#syMobileToolbar") || t.closest("#syMobileToolbarSheet") ||
@@ -1368,18 +1389,18 @@ const MobileToolbar = (function () {
             tableResizeHold = false;
             tableResizeAt = Date.now();
         };
-        document.addEventListener("touchend", endTableResize, true);
-        document.addEventListener("touchcancel", endTableResize, true);
-        document.addEventListener("mouseup", endTableResize, true);
-        document.addEventListener("pointerup", endTableResize, true);
-        document.addEventListener("pointercancel", endTableResize, true);
+        listenGlobal(document, "touchend", endTableResize, true);
+        listenGlobal(document, "touchcancel", endTableResize, true);
+        listenGlobal(document, "mouseup", endTableResize, true);
+        listenGlobal(document, "pointerup", endTableResize, true);
+        listenGlobal(document, "pointercancel", endTableResize, true);
         /* 拖拽中续期：只有 hold 生效时才写，开销可忽略 */
-        document.addEventListener("touchmove", () => {
+        listenGlobal(document, "touchmove", () => {
             if (tableResizeHold) tableResizeAt = Date.now();
         }, { passive: true, capture: true });
         /* v0.8.70：**捕获阶段、早于思源** —— tableControl.startColumnResize 在
            pointerdown 里同步 blur 当前单元格；这里晚一步，焦点就已经掉完了。 */
-        document.addEventListener("pointerdown", (ev) => {
+        listenGlobal(document, "pointerdown", (ev) => {
             const t = ev.target;
             if (!t || t.nodeType !== 1 || !t.closest) return;
             if (t.closest(TABLE_STRUCTURE_SEL) || nearColumnBoundary(t, ev.clientX) || inTableBlock(t)) {
@@ -1388,7 +1409,7 @@ const MobileToolbar = (function () {
         }, { capture: true, passive: true });
         /* 思源 blurTouchEditor 结束时会派发该事件（随即 activeBlur(true) 收键盘），
            兜底再标一次；重复调用只是刷新时间戳，无副作用。 */
-        window.addEventListener("siyuan-mobile-table-action", () => markTableStructureGesture());
+        listenGlobal(window, "siyuan-mobile-table-action", () => markTableStructureGesture());
     }
 
     /* 重申一次软键盘。与思源官方的 callMobileAppShowKeyboard() 同一条桥接
@@ -2234,6 +2255,7 @@ const MobileToolbar = (function () {
     async function focusBlockEnd(id) {
         if (!CONFIG.focusAfterInsert || !id) return;
         await sleep(220);
+        if (destroyed) return;
         const el = blockEl(id);
         if (!el) return;
         focusEditable(el.querySelector('[contenteditable="true"]'));
@@ -2721,17 +2743,21 @@ const MobileToolbar = (function () {
             input.style.left = "-9999px";
             input.style.opacity = "0";
             let done = false;
-            input.addEventListener("change", () => {
+            let timer: any = 0;
+            const finish = (files) => {
+                if (done) return;
                 done = true;
-                const files = Array.prototype.slice.call(input.files || []);
-                resolve(files);
-                setTimeout(() => input.remove(), 1000);
-            });
+                clearTimeout(timer);
+                input.remove();
+                resolve(files || []);
+            };
+            input.addEventListener("change", () => {
+                finish(Array.prototype.slice.call(input.files || []));
+            }, {once: true});
+            input.addEventListener("cancel", () => finish([]), {once: true});
             document.body.appendChild(input);
+            timer = setTimeout(() => finish([]), 120000);
             input.click();
-            setTimeout(() => {
-                if (!done && input.parentNode) input.remove();
-            }, 120000);
         });
     }
 
@@ -2978,12 +3004,12 @@ const MobileToolbar = (function () {
             panel.style.transition = "none";
             ev.preventDefault();
         });
-        window.addEventListener("mousemove", (ev) => {
+        listenGlobal(window, "mousemove", (ev) => {
             if (!mouseDown) return;
             dy = Math.max(0, ev.clientY - startY);
             panel.style.transform = "translateY(" + dy + "px)";
         });
-        window.addEventListener("mouseup", () => {
+        listenGlobal(window, "mouseup", () => {
             if (!mouseDown) return;
             mouseDown = false;
             finish();
@@ -3101,6 +3127,7 @@ const MobileToolbar = (function () {
 
             function close(val) {
                 mask.removeEventListener("click", onMask);
+                mask.removeEventListener("touchstart", onMaskTouchStart);
                 mask.removeEventListener("touchend", onMaskTouch);
                 sheetCloser = null;
                 /* v0.8.51：面板/选择器关闭时必须撤销「焦点守卫」状态。
@@ -3912,8 +3939,10 @@ const MobileToolbar = (function () {
         if (destroyed) return;
         ["showKeyboardToolbar", "hideKeyboardToolbar"].forEach((name) => {
             if (origToolbarFns[name] || typeof window[name] !== "function") return;
-            origToolbarFns[name] = window[name];
-            window[name] = function () {
+            const original = window[name];
+            origToolbarFns[name] = original;
+            const wrapped = function () {
+                if (destroyed) return original.apply(this, arguments);
                 /* v0.8.50：原生层（APP 自带键盘工具条折叠键 / 系统收键盘回调）调
                    hideKeyboardToolbar(true) 时，先记下时刻——折叠键可能早于或不派发
                    keyboard-hiding 事件，这里单独记时间戳合入 genuineKeyboardDismiss()，
@@ -4010,7 +4039,7 @@ const MobileToolbar = (function () {
                     lastTableTapAt && Date.now() - lastTableTapAt < 600) {
                     return 2;
                 }
-                const ret = origToolbarFns[name].apply(this, arguments);
+                const ret = original.apply(this, arguments);
                 setKb(name === "showKeyboardToolbar");
                 /* v0.8.92：showKeyboardToolbarElement() 已 remove fn__none 且
                    updateKeyboardToolbarPosition() 完成，此刻位置确定 —— 这是
@@ -4021,11 +4050,14 @@ const MobileToolbar = (function () {
                 scheduleMeasure();
                 return ret;
             };
+            wrappedToolbarFns[name] = wrapped;
+            window[name] = wrapped;
         });
     }
 
     // 这两个全局函数由思源前端稍后定义，注入窗口期可能抓不到，重试一段时间
     function hookNativeToolbarWithRetry(times) {
+        if (destroyed) return;
         hookNativeToolbar();
         if (times > 0) {
             setTimeout(() => hookNativeToolbarWithRetry(times - 1), 700);
@@ -4332,7 +4364,9 @@ const MobileToolbar = (function () {
        引述 / 表格 / 块 / 样式 / 公式 / 图表。
        其中「插入」面板已含模板、日期、时间、日期时间，所以原来独立的
        模板 / 日期时间按钮不再单独占位；老用户配置不受影响（保存过的按钮照旧生效），
-       需要时也可以在设置里把 `模板`、`日期时间` 再加回工具条。 */
+       需要时也可以在设置里把 `模板`、`日期时间` 再加回工具条。
+       —— 2026-12-13：外部 JSON 默认配置方案已否决（那份 JSON 是某台设备上的
+       个人布局，含随机 id 与空按钮），默认值仍由 PANEL_PRESETS 派生，避免两处漂移。 */
     const DEFAULT_BUTTONS = [
         { id: "heading",  name: "标题", type: "panel", icon: "iconH1", enabled: true,
           children: PANEL_PRESETS.headingPanel.map((b) => Object.assign({}, b)) },
@@ -4354,15 +4388,15 @@ const MobileToolbar = (function () {
           children: PANEL_PRESETS.diagramPanel.map((b) => Object.assign({}, b)) }
     ];
 
-    /* ==================================================================== 迁移
-       0.5.0 是一次「动作库补全」：面板从 6 个扩到 10 个，旧默认里的
+    /* 旧配置迁移：插件入口在读到「已有配置」时会调用一次（见 index.ts）。
+     0.5.0 是一次「动作库补全」：面板从 6 个扩到 10 个，旧默认里的
        插入（单个「插入图片或文件」按钮）/ 页签 / 日期时间 / 模板 被
        插入（19 项面板）/ 块 / 样式 / 图表 取代。
        下面这段负责把老用户平滑带过来，规则刻意保守：
          ① 若存下来的按钮与 v0.4.x 默认九按钮「指纹完全一致」——说明用户从没动过，
             直接换成新的默认九面板；
-         ② 若用户自己改过（增删 / 改名 / 换图标 / 调顺序），一律不碰，
-            只对「子项与旧内置预设逐项一致」的面板补全子项（当前只有
+         ② 用户已有子项全部保留，只给匹配旧预设 ID 序列的面板追加缺失项，
+            当前只有
             列表面板：无序 / 有序 / 任务 → 追加 思维导图块）。
        两种情况都幂等：跑过一次后指纹不再匹配，不会反复迁移。 */
     const LEGACY_PRESET_CHILD_IDS = {
@@ -4411,9 +4445,10 @@ const MobileToolbar = (function () {
 
     /* 返回 { buttons, migrated }：migrated 取值 "" | "default" | "panel" */
     function migrateButtons(list) {
-        if (!Array.isArray(list) || !list.length) {
+        if (!Array.isArray(list)) {
             return { buttons: cloneButtons(DEFAULT_BUTTONS), migrated: "default" };
         }
+        if (!list.length) return { buttons: [], migrated: "" };
         if (list.map(buttonSig).join(";") === LEGACY_DEFAULT_SIG) {
             return { buttons: cloneButtons(DEFAULT_BUTTONS), migrated: "default" };
         }
@@ -4423,10 +4458,11 @@ const MobileToolbar = (function () {
             const ids = def.children.map((c) => (c && c.id) || "").join(",");
             const key = LEGACY_PRESET_BY_CHILDREN[ids];
             if (!key || !PANEL_PRESETS[key]) return def;
-            const next = cloneButtons(PANEL_PRESETS[key]);
-            if (next.map((c) => c.id).join(",") === ids) return def;   // 子项没变化，保持原对象引用
+            const existingIds = new Set(def.children.map((c) => c && c.id));
+            const missing = PANEL_PRESETS[key].filter((c) => !existingIds.has(c.id));
+            if (!missing.length) return def;
             touched = true;
-            return Object.assign({}, def, { children: next });
+            return Object.assign({}, def, { children: def.children.concat(cloneButtons(missing)) });
         });
         return { buttons: touched ? out : list, migrated: touched ? "panel" : "" };
     }
@@ -4738,13 +4774,10 @@ const MobileToolbar = (function () {
         return all;
     }
 
-    /* 执行一个「设置」按钮：多级降级，绝不静默无反应。
-       ① 首选：对主菜单里的官方条目元素派发一个**冒泡 click**——移动端 #menu 在 App 启动时
-          就整体渲染、点击委托在容器上，这一步会原样走思源官方处理（打开对应设置页签 /
-          打开面板 / 执行动作），跨版本最稳；
-       ② 降级：条目不在 DOM 里时，若它有对应的全局命令（SETTING_COMMANDS）走命令系统；
-       ③ 再降级：menuConfigXxx（设置页签）还原出 tab id 走 openSetting 命令；
-       ④ 兜底：明确提示。 */
+    /* 执行一个「设置」按钮：
+       ① 对主菜单里的官方条目元素派发冒泡 click，沿用思源的移动端处理；
+       ② 条目不在 DOM 里时，通过入口注入的 globalCommand 适配器执行；
+       ③ 都不可用时明确提示。 */
     function execSettingCommand(settingId) {
         const id = String(settingId || "");
         if (!id) return;
@@ -4766,14 +4799,9 @@ const MobileToolbar = (function () {
                 } catch (e) { /* 派发失败，继续降级 */ }
             }
         }
-        const sy: any = (typeof window !== "undefined") ? window.siyuan : null;
-        const cmds = sy && sy.commands;
         const cmd = SETTING_COMMANDS[id];
-        if (cmd && cmds && typeof cmds.execCommand === "function") {
-            try { if (cmds.execCommand(cmd) !== false) return; } catch (e) { /* 忽略 */ }
-        }
-        if (/^menuConfig/.test(id) && cmds && typeof cmds.execCommand === "function") {
-            try { if (cmds.execCommand("openSetting", id.slice(10).toLowerCase()) !== false) return; } catch (e) { /* 忽略 */ }
+        if (cmd && commandRunner) {
+            try { if (commandRunner(cmd) !== false) return; } catch (e) { /* 忽略 */ }
         }
         toast("无法打开「" + label + "」", true);
     }
@@ -5285,7 +5313,7 @@ const MobileToolbar = (function () {
 
         // 布局稳定后再判断一次是否出现横向滑动（首帧 clientWidth 可能还没就绪）
         requestAnimationFrame(() => updateOverflow());
-        window.addEventListener("resize", updateOverflow, { passive: true });
+        listenGlobal(window, "resize", updateOverflow, { passive: true });
 
         // 模板选择面板（仅在无法调用思源自带模板面板时使用）
         sheet = ce("div");
@@ -5342,6 +5370,7 @@ const MobileToolbar = (function () {
 
     let iconRetry = 0;
     function rebuildIconsWithRetry() {
+        if (destroyed) return;
         clearSymbolCache();
         const changed = rebuildIcons();
         iconRetry++;
@@ -5476,7 +5505,7 @@ const MobileToolbar = (function () {
             bar.style.setProperty("--sy-mb-rubber", "");
             rubberX = 0;
             setTimeout(() => {
-                if (rubberX === 0) {
+                if (!destroyed && bar && rubberX === 0) {
                     bar.classList.remove("sy-mb-rubber-out");
                     bar.style.setProperty("--sy-mb-rubber", "");
                 }
@@ -5682,6 +5711,7 @@ const MobileToolbar = (function () {
             pressIn(el);
             if (onLongPress) {
                 lpTimer = setTimeout(() => {
+                    if (destroyed) return;
                     fired = true;
                     pressOut(el);
                     if (navigator.vibrate) { try { navigator.vibrate(10); } catch (e) {} }
@@ -5754,11 +5784,11 @@ const MobileToolbar = (function () {
         /* v0.8.82：window 捕获一定早于思源 tableCellRichEditor 的 document 捕获，
            必须在它之前把本次按压标记为「仍属于单元格编辑器」，否则 lite 实例
            会在我们的 bar pointerdown 到达前就被 finish() 销毁。 */
-        window.addEventListener("pointerdown", markNativeCellOwner,
+        listenGlobal(window, "pointerdown", markNativeCellOwner,
             { capture: true, passive: true });
         /* 与原生 bindMobileToolbar 相同：focusin / pointerdown 激活当前编辑器。
            activeProtyle 会跨 TABLE 焦点与 TH 假选区保留，供块插入使用。 */
-        document.addEventListener("focusin", (ev) => {
+        listenGlobal(document, "focusin", (ev) => {
             activateProtyleFromTarget(ev.target, "focusin");
             rememberActiveRange();
         }, true);
@@ -5769,16 +5799,16 @@ const MobileToolbar = (function () {
             if (destroyed || pendingShow) return;
             try { updateVisibility(); } catch (e) { /* ignore */ }
         };
-        document.addEventListener("focusin", syncEditorVisibility, true);
-        document.addEventListener("focusout", syncEditorVisibility, true);
-        document.addEventListener("pointerdown", (ev) => {
+        listenGlobal(document, "focusin", syncEditorVisibility, true);
+        listenGlobal(document, "focusout", syncEditorVisibility, true);
+        listenGlobal(document, "pointerdown", (ev) => {
             activateProtyleFromTarget(ev.target, "pointerdown");
             rememberActiveRange();
         }, true);
         // 记录最近一次编辑位置（焦点被工具条抢走后依然可用）
         // 打字时 selectionchange 几乎每个按键都触发；用 rAF 合并到每帧最多一次
         let selPending = false;
-        document.addEventListener("selectionchange", () => {
+        listenGlobal(document, "selectionchange", () => {
             rememberActiveRange();
             if (selPending) return;
             selPending = true;
@@ -5792,7 +5822,7 @@ const MobileToolbar = (function () {
             });
         }, true);
 
-        document.addEventListener("focusin", (ev) => {
+        listenGlobal(document, "focusin", (ev) => {
             const id = blockIdOf(ev.target);
             if (id) {
                 lastBlockId = id;
@@ -5800,7 +5830,7 @@ const MobileToolbar = (function () {
             }
         }, true);
 
-        document.addEventListener("pointerdown", (ev) => {
+        listenGlobal(document, "pointerdown", (ev) => {
             if (ev.target && ev.target.closest && ev.target.closest(".protyle-wysiwyg")) {
                 const id = blockIdOf(ev.target);
                 if (id) {
@@ -5812,17 +5842,17 @@ const MobileToolbar = (function () {
 
         // 键盘 / 视口变化
         if (window.visualViewport) {
-            window.visualViewport.addEventListener("resize", () => {
+            listenGlobal(window.visualViewport, "resize", () => {
                 scanDirty = true;                 // 视口变了，扫描缓存需要刷新
                 scheduleMeasure([0, 120, 320]);
             });
-            window.visualViewport.addEventListener("scroll", () => scheduleMeasure([0]));
+            listenGlobal(window.visualViewport, "scroll", () => scheduleMeasure([0]));
         }
-        window.addEventListener("resize", () => {
+        listenGlobal(window, "resize", () => {
             scanDirty = true;
             scheduleMeasure([0, 120, 320]);
         });
-        window.addEventListener("orientationchange", () => {
+        listenGlobal(window, "orientationchange", () => {
             maxViewportH = 0;   // 旋转后重建视口基准
             scanDirty = true;
             scanForce = true;   // 坐标系全变，强制立即重扫
@@ -5830,7 +5860,7 @@ const MobileToolbar = (function () {
         });
 
         // 官方键盘工具条显示 / 隐藏时会派发该事件（keyboardToolbar.ts:878/890/992）
-        window.addEventListener("siyuan-mobile-keyboard-change", (ev) => {
+        listenGlobal(window, "siyuan-mobile-keyboard-change", (ev) => {
             const on = !!(ev && (ev as any).detail);
             setKb(on);
             /* v0.8.36：键盘（连工具条）被收 = 用户/系统主动收键盘的信号，
@@ -5842,7 +5872,7 @@ const MobileToolbar = (function () {
         });
 
         // Android SDK 32+：键盘收起前会派发该事件（见 Utils.hideKeyboardAndToolbar）
-        window.addEventListener("siyuan-mobile-keyboard-hiding", () => {
+        listenGlobal(window, "siyuan-mobile-keyboard-hiding", () => {
             setKb(false, true);   // v0.8.88：明确收起，不走 200ms 确认窗口
             kbHidingAt = Date.now();   // v0.8.36：主动收键盘信号，守卫让路
             /* v0.8.90：置 1200ms 强让路闩锁并撤销续锁。安卓在真正收键盘前
@@ -5855,9 +5885,9 @@ const MobileToolbar = (function () {
         });
 
         // 原生层手指抬起通知（见 MainActivity#initUIElements）
-        window.addEventListener("nativePhysicalTouchUp", () => scheduleMeasure([0]));
+        listenGlobal(window, "nativePhysicalTouchUp", () => scheduleMeasure([0]));
 
-        document.addEventListener("visibilitychange", () => {
+        listenGlobal(document, "visibilitychange", () => {
             if (!document.hidden) {
                 syncMode();
                 scanDirty = true;
@@ -5897,11 +5927,17 @@ const MobileToolbar = (function () {
     }
 
     /* ============================================== 卸载 ================== */
-    /* 插件禁用 / 更新时调用：移除 DOM、清掉定时器与轮询、还原被包装的原生函数。
-       （document / window 上的监听器在 bar 为空时都会直接 return，无副作用。） */
     function destroy() {
         if (destroyed) return;
         destroyed = true;
+        closeCompanionPanels();
+        lifecycleAbort?.abort();
+        lifecycleAbort = null;
+        cancelKeyboardAlive();
+        kbHoldToken++;
+        if (barTouchTimer) { clearTimeout(barTouchTimer); barTouchTimer = 0; }
+        barTouching = false;
+        panning = false;
 
         measureTimers.forEach(clearTimeout);
         measureTimers = [];
@@ -5916,9 +5952,16 @@ const MobileToolbar = (function () {
         intervals.length = 0;
 
         Object.keys(origToolbarFns).forEach((name) => {
-            window[name] = origToolbarFns[name];
+            if (window[name] === wrappedToolbarFns[name]) window[name] = origToolbarFns[name];
+            delete wrappedToolbarFns[name];
             delete origToolbarFns[name];
         });
+        if (guardedBlur && originalBlur && HTMLElement.prototype.blur === guardedBlur) {
+            try { HTMLElement.prototype.blur = originalBlur; } catch (e) { /* ignore */ }
+        }
+        guardedBlur = null;
+        originalBlur = null;
+        focusGuardInstalled = false;
 
         if (mo) { mo.disconnect(); mo = null; }
         if (panRaf) { cancelAnimationFrame(panRaf); panRaf = 0; }
@@ -5936,6 +5979,8 @@ const MobileToolbar = (function () {
         wysCache = null;
         scanHitS = null;
         scanHitD = null;
+        lastEditable = null;
+        lastRange = null;
         lastOffsetVal = "";
         lastSafeVal = "";
         lastStackVal = "";
@@ -5945,12 +5990,16 @@ const MobileToolbar = (function () {
         pressInsertionContext = null;
         mathHandoffUntil = 0;
         protyleByWys.clear();
+        editorsProvider = null;
+        commandRunner = null;
 
         if (document.body) {
             document.body.classList.remove("sy-mb-enabled");
             document.body.classList.remove("sy-mb-pad");
         }
-        document.documentElement.style.removeProperty("--sy-mb-stack");
+        ["--sy-mb-stack", "--sy-mb-offset", "--sy-mb-safe", "--sy-mb-panel-z"].forEach((key) => {
+            document.documentElement.style.removeProperty(key);
+        });
         try { delete window.syMobileToolbar; } catch (e) { /* ignore */ }
     }
 
@@ -5969,6 +6018,8 @@ const MobileToolbar = (function () {
             return;
         }
 
+        lifecycleAbort?.abort();
+        lifecycleAbort = new window.AbortController();
         buildBar();
         syncMode();
         rebuildIconsWithRetry();
@@ -6022,12 +6073,13 @@ const MobileToolbar = (function () {
             registerProtyle: registerProtyle,
             /* v0.8.77：注入思源 getAllEditor()，作为登记表之外的兜底通道 */
             setEditorsProvider: setEditorsProvider,
+            setCommandRunner: setCommandRunner,
             /* v0.8.16：工具栏末尾「设置入口」齿轮的开关（热生效，可反复调用） */
             setSettingsEntry: setSettingsEntry,
             setButtons: setButtons,
             getButtons: () => (Array.isArray(CONFIG.buttons) ? CONFIG.buttons : DEFAULT_BUTTONS),
             refreshButtons: rebuildButtons,
-            defaultButtons: () => DEFAULT_BUTTONS.map((b) => JSON.parse(JSON.stringify(b))),
+            defaultButtons: () => DEFAULT_BUTTONS.map((b) => JSON.parse(JSON.stringify(b))),
             /* 旧版配置 → 新版默认的平滑迁移（见 LEGACY_DEFAULT_SIG 注释） */
             migrateButtons: migrateButtons
         };
@@ -6070,9 +6122,10 @@ const MobileToolbar = (function () {
         registerProtyle: registerProtyle,
         /* v0.8.77：注入思源 getAllEditor()，作为登记表之外的兜底通道 */
         setEditorsProvider: setEditorsProvider,
+        setCommandRunner: setCommandRunner,
         /* v0.8.16：工具栏末尾「设置入口」齿轮的开关（热生效，可反复调用） */
         setSettingsEntry: setSettingsEntry,
-        defaultButtons: () => DEFAULT_BUTTONS.map((b) => JSON.parse(JSON.stringify(b))),
+        defaultButtons: () => DEFAULT_BUTTONS.map((b) => JSON.parse(JSON.stringify(b))),
         /* 旧版配置 → 新版默认的平滑迁移：{ buttons, migrated } */
         migrateButtons: migrateButtons,
         setButtons: setButtons,
