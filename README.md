@@ -1,6 +1,25 @@
 # BlockBar·Bolt
 
+中文说明：[README.zh-CN.md](README.zh-CN.md)
+
 A SiYuan plugin that docks a customizable quick toolbar right above the mobile keyboard toolbar, so the actions you use most while editing are one tap away without leaving the keyboard.
+
+## Changelog
+
+**1.0.4-test** · 2026-12-14
+
+- Docs: the README now starts with a changelog section kept in sync with the full CHANGELOG.md. Functional behaviour is identical to 1.0.3; this version is a local test marker only.
+
+**1.0.3** · 2026-12-13
+
+- Changed: the default layout is now 13 entries with 8 enabled, the insert panel is trimmed to 6 actions and the block panel to 6; default button ids are stable semantic ids.
+- Added: the compatibility migration only appends (never replaces) — it adds missing children to legacy panels without touching your order, names, icons or enabled state, and runs once behind a version gate.
+- Fixed: native `blur` and `Protyle.init` wrappers are restored on unload, so hot reloads and re-enables no longer interfere with each other.
+- Fixed: cancelling the file picker now ends the action immediately instead of waiting for a timeout.
+- Improved: config export uses SiYuan's official `saveExportFile`, and settings buttons use the official `globalCommand`.
+- Fixed: the caret in table cells is remembered by column index, so tables with merged cells no longer jump to the first cell after re-render.
+
+📖 [Full changelog (CHANGELOG_en.md)](https://github.com/Clymer-git/siyuan-plugin-BlockBar/blob/main/CHANGELOG_en.md)
 
 ## Features
 
