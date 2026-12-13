@@ -4,7 +4,7 @@ A SiYuan plugin that docks a customizable quick toolbar right above the mobile k
 
 ## Features
 
-- Quick toolbar with 9 default panels (heading / list / insert / quote / table / block / style / math / diagram), fully customizable.
+- Quick toolbar with heading, list, insert, quote, table, block, math and date/time actions enabled by default; optional style and diagram panels are included but disabled, and everything is customizable.
 - Buttons and panels can be added, removed, renamed, re-iconed, reordered (drag the handle) and disabled one by one.
 - Keyboard-friendly: toolbar actions do not steal the soft keyboard; it only closes when a native menu or a dialog needs the space.
 - Dynamic capability discovery: icon list and menu entries are read from the running SiYuan, so new icons and menu items usually appear without a plugin update.

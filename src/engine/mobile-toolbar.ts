@@ -215,7 +215,7 @@ const MobileToolbar = (function () {
         dateYearSpan: 10,
         // 时间滚轮的分钟步长（分钟）：10 → 00 / 10 / 20 / 30 / 40 / 50
         timeStepMin: 10,
-        // 自定义按钮列表。null = 走 DEFAULT_LAYOUT（见 action-catalog.ts）物化出的默认布局
+        // 自定义按钮列表。null = 使用 action-catalog.ts 中的首次安装默认布局
         buttons: null,
         /* ---------------------------------------------- 官方斜杠值（插入组） --------
            逐字抄自 app/src/mobile/util/keyboardToolbar.ts:369-431（移动端键盘工具条的
@@ -4222,7 +4222,7 @@ const MobileToolbar = (function () {
 
     /* ========================================== 自定义按钮（v0.3） ======== */
     /* 按钮由配置驱动：
-         CONFIG.buttons = null → 用 DEFAULT_LAYOUT 物化出的默认按钮
+         CONFIG.buttons = null → 使用 DEFAULT_LAYOUT 物化的默认按钮
          CONFIG.buttons = []   → 空工具条（全部交给用户在设置面板里拼）
        每个按钮：{ id, name, type, icon, tip?, enabled?, ... }
          type = panel    → 点开弹出子面板，子按钮在 children[] 里配置（关键新增）
@@ -4353,52 +4353,44 @@ const MobileToolbar = (function () {
     };
 
     /* 面板预设 id → 中文名（设置面板下拉分组用） */
-    /* 面板按钮的显示名 —— 与动作目录同源，不在默认布局里再写一遍 */
     const PANEL_PRESET_NAMES: Record<string, string> = {};
-    Object.keys(PANEL_META).forEach((k) => { PANEL_PRESET_NAMES[k] = PANEL_META[k].label; });
+    Object.keys(PANEL_META).forEach((key) => { PANEL_PRESET_NAMES[key] = PANEL_META[key].label; });
 
-    /* v0.3 起工具条按钮改「面板」结构：面板类按钮用 type:"panel" + children
-       描述面板内的子按钮，所有内容可在设置页增删改。
-       ── 0.5.0 ───────────────────────────────────────────────────────────────
-       默认 9 个按钮重排为「覆盖思源块功能面板」的九宫格：标题 / 列表 / 插入 /
-       引述 / 表格 / 块 / 样式 / 公式 / 图表。
-       其中「插入」面板已含模板、日期、时间、日期时间，所以原来独立的
-       模板 / 日期时间按钮不再单独占位；老用户配置不受影响（保存过的按钮照旧生效），
-       需要时也可以在设置里把 `模板`、`日期时间` 再加回工具条。
-       —— 2026-12-13：外部 JSON 默认配置方案已否决（那份 JSON 是某台设备上的
-       个人布局，含随机 id 与空按钮），默认值仍由 PANEL_PRESETS 派生，避免两处漂移。 */
-    /* 默认布局 → 可渲染的按钮定义。
-       名称 / 图标 / 子项全部来自动作目录（PANEL_META / PANEL_PRESETS / ACTION_NAMES /
-       SETTING_ITEMS），这里只落地「选择 + 顺序 + 启停」。
-       惰性构建：SETTING_ITEMS 等表在本文件更后面才定义。 */
+    /* 默认布局只负责选择、顺序和启停；动作名称、图标及面板子项来自权威目录。
+       延迟到首次使用时构建，确保后面的 ACTION_NAMES 和 SETTING_ITEMS 已初始化。 */
     let defaultButtonsCache = null;
     function buildDefaultButtons() {
         return DEFAULT_LAYOUT.map((item) => {
-            const on = item.enabled !== false;
+            const enabled = item.enabled !== false;
             if (item.panel) {
-                const meta = PANEL_META[item.panel] || { label: item.panel, icon: "iconList" };
-                const preset = (PANEL_PRESETS[item.panel] || []).map((c) => Object.assign({}, c));
-                const kids = item.actions
-                    ? item.actions
-                        .map((id) => preset.filter((c) => c.builtinId === id || c.id === id)[0])
-                        .filter((c) => !!c)
+                const meta = PANEL_META[item.panel];
+                const preset = PANEL_PRESETS[item.panel];
+                if (!meta || !preset) throw new Error("Unknown default preset: " + item.panel);
+                const children = item.actions
+                    ? item.actions.map((actionId) => {
+                        const child = preset.filter((candidate) => candidate.builtinId === actionId)[0];
+                        if (!child) throw new Error("Unknown default action: " + actionId);
+                        return child;
+                    })
                     : preset;
                 return {
                     id: item.id, name: meta.label, type: "panel", icon: meta.icon,
-                    enabled: on, children: kids
+                    tip: "", enabled: enabled, children: cloneButtons(children)
                 };
             }
             if (item.setting) {
-                const def = SETTING_ITEMS.filter((x) => x.value === item.setting)[0];
+                const setting = SETTING_ITEMS.filter((entry) => entry.value === item.setting)[0];
+                if (!setting) throw new Error("Unknown default setting: " + item.setting);
                 return {
-                    id: item.id, name: def ? def.label : item.setting, type: "setting",
-                    icon: def ? def.icon : "iconSettings", enabled: on, settingId: item.setting
+                    id: item.id, name: setting.label, type: "setting", icon: setting.icon,
+                    tip: "", enabled: enabled, settingId: item.setting
                 };
             }
-            const bid = item.action || item.id;
+            const builtinId = item.action || item.id;
             return {
-                id: item.id, name: ACTION_NAMES[bid] || bid, type: "builtin",
-                icon: ACTION_ICONS[bid] || "iconList", enabled: on, builtinId: bid
+                id: item.id, name: ACTION_NAMES[builtinId] || builtinId, type: "builtin",
+                icon: ACTION_ICONS[builtinId] || "iconList", tip: "", enabled: enabled,
+                builtinId: builtinId
             };
         });
     }
@@ -4408,17 +4400,13 @@ const MobileToolbar = (function () {
         return cloneButtons(defaultButtonsCache);
     }
 
-    /* 旧配置迁移：插件入口在读到「已有配置」时会调用一次（见 index.ts）。
-     0.5.0 是一次「动作库补全」：面板从 6 个扩到 10 个，旧默认里的
-       插入（单个「插入图片或文件」按钮）/ 页签 / 日期时间 / 模板 被
-       插入（19 项面板）/ 块 / 样式 / 图表 取代。
-       下面这段负责把老用户平滑带过来，规则刻意保守：
-         ① 若存下来的按钮与 v0.4.x 默认九按钮「指纹完全一致」——说明用户从没动过，
-            直接换成新的默认九面板；
-         ② 用户已有子项全部保留，只给匹配旧预设 ID 序列的面板追加缺失项，
-            当前只有
-            列表面板：无序 / 有序 / 任务 → 追加 思维导图块）。
-       两种情况都幂等：跑过一次后指纹不再匹配，不会反复迁移。 */
+    function cloneButtons(list) {
+        return (list || []).map((b) => JSON.parse(JSON.stringify(b)));
+    }
+
+    /* 旧内置面板的「子项 id 序列」→ 预设名。
+       按子项序列反查而不是按按钮 id，是因为老配置里按钮 id 是短名（list / tabs / math），
+       与预设名（listPanel / tabsPanel …）并不一致。 */
     const LEGACY_PRESET_CHILD_IDS = {
         headingPanel: ["h1", "h2", "h3", "h4", "h5", "h6"],
         listPanel: ["ul", "ol", "task"],
@@ -4427,28 +4415,15 @@ const MobileToolbar = (function () {
         tabsPanel: ["tabs", "code", "html", "mindmap"],
         mathPanel: ["math", "inlineMath"]
     };
-
-    /* 反查表：旧内置面板的「子项 id 序列」 → 预设名。
-       按子项序列反查而不是按按钮 id，是因为老配置里按钮 id 是短名
-       （list / tabs / math），和预设名（listPanel / tabsPanel …）并不一致。 */
     const LEGACY_PRESET_BY_CHILDREN = {};
-    Object.keys(LEGACY_PRESET_CHILD_IDS).forEach((k) => {
-        LEGACY_PRESET_BY_CHILDREN[LEGACY_PRESET_CHILD_IDS[k].join(",")] = k;
+    Object.keys(LEGACY_PRESET_CHILD_IDS).forEach((key) => {
+        LEGACY_PRESET_BY_CHILDREN[LEGACY_PRESET_CHILD_IDS[key].join(",")] = key;
     });
 
-
-    function cloneButtons(list) {
-        return (list || []).map((b) => JSON.parse(JSON.stringify(b)));
-    }
-
-    /* 读取配置时的决策（纯函数，便于测试）：
-         · 没有存过（null / 非数组）→ 用默认布局
-         · 存过空数组            → 就是空工具条，不生成默认按钮
-         · 存过配置              → 原样返回，交给兼容迁移处理 */
     function resolveButtons(saved) {
-        if (!Array.isArray(saved)) return { buttons: defaultButtons(), source: "default" };
-        if (!saved.length) return { buttons: [], source: "empty" };
-        return { buttons: saved, source: "saved" };
+        if (!Array.isArray(saved)) return {buttons: defaultButtons(), source: "default"};
+        if (!saved.length) return {buttons: [], source: "empty"};
+        return {buttons: saved, source: "saved"};
     }
 
     /* 兼容迁移（**只补不覆盖**）：
@@ -4456,7 +4431,7 @@ const MobileToolbar = (function () {
        绝不替换整套布局、不改顺序 / 名称 / 图标 / 启停状态。
        幂等：补过之后序列不再匹配，重复调用无副作用。 */
     function migrateButtons(list) {
-        if (!Array.isArray(list) || !list.length) return { buttons: list || [], migrated: "" };
+        if (!Array.isArray(list) || !list.length) return {buttons: list || [], migrated: ""};
         let touched = false;
         const out = list.map((def) => {
             if (!def || def.type !== "panel" || !Array.isArray(def.children)) return def;
@@ -4467,27 +4442,30 @@ const MobileToolbar = (function () {
             const missing = PANEL_PRESETS[key].filter((c) => !existingIds.has(c.id));
             if (!missing.length) return def;
             touched = true;
-            return Object.assign({}, def, { children: def.children.concat(cloneButtons(missing)) });
+            return Object.assign({}, def, {children: def.children.concat(cloneButtons(missing))});
         });
-        return { buttons: touched ? out : list, migrated: touched ? "panel" : "" };
+        return {buttons: touched ? out : list, migrated: touched ? "panel" : ""};
     }
 
     /* 加载计划：把「用哪套按钮 / 要不要落盘」的决定集中在一处，入口只负责执行。
        迁移带版本号：migratedVersion >= CONFIG_MIGRATION_VERSION 时直接跳过；
-       只有在**确实补了东西**时才需要落盘（否则不写 saveData，避免无意义写入）。 */
+       只有在**确实补了东西**时才要求落盘（否则不写 saveData，避免无意义写入）。 */
     function planConfigLoad(saved, migratedVersion) {
         const resolved = resolveButtons(saved);
-        if (resolved.source !== "saved") {
-            return { buttons: resolved.buttons, source: resolved.source, migrated: "", persist: false };
-        }
-        if (Number(migratedVersion) >= CONFIG_MIGRATION_VERSION) {
-            return { buttons: resolved.buttons, source: "saved", migrated: "", persist: false };
-        }
-        const m = migrateButtons(resolved.buttons);
-        if (!m.migrated) {
-            return { buttons: resolved.buttons, source: "saved", migrated: "", persist: false };
-        }
-        return { buttons: m.buttons, source: "saved", migrated: m.migrated, persist: true };
+        const base = {
+            buttons: resolved.buttons,
+            source: resolved.source,
+            settingsEntry: resolved.source === "default" ? DEFAULT_SETTINGS_ENTRY : null,
+            migrated: "",
+            persist: false
+        };
+        if (resolved.source !== "saved") return base;
+        if (Number(migratedVersion) >= CONFIG_MIGRATION_VERSION) return base;
+        const result = migrateButtons(resolved.buttons);
+        if (!result.migrated) return base;
+        return Object.assign({}, base, {
+            buttons: result.buttons, migrated: result.migrated, persist: true
+        });
     }
 
     /* 内置动作注册表：自定义按钮的 builtinId 从这里取值。
@@ -6104,11 +6082,10 @@ const MobileToolbar = (function () {
             refreshButtons: rebuildButtons,
             defaultButtons: () => defaultButtons(),
             defaultSettingsEntry: () => DEFAULT_SETTINGS_ENTRY,
-            /* 配置读取决策 / 兼容迁移（只补不覆盖） */
             resolveButtons: resolveButtons,
             planConfigLoad: planConfigLoad,
             migrationVersion: CONFIG_MIGRATION_VERSION,
-            migrateButtons: migrateButtons
+            migrateButtons: migrateButtons,
         };
     }
 
@@ -6154,7 +6131,6 @@ const MobileToolbar = (function () {
         setSettingsEntry: setSettingsEntry,
         defaultButtons: () => defaultButtons(),
         defaultSettingsEntry: () => DEFAULT_SETTINGS_ENTRY,
-        /* 配置读取决策 / 兼容迁移（只补不覆盖）/ 迁移版本号 */
         resolveButtons: resolveButtons,
         planConfigLoad: planConfigLoad,
         migrationVersion: CONFIG_MIGRATION_VERSION,

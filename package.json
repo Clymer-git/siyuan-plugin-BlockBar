@@ -8,7 +8,7 @@
     "build": "webpack --config webpack.config.js --mode production",
     "pack": "npm run build && node scripts/pack.js && node scripts/verify-zip.cjs",
     "typecheck": "tsc --noEmit",
-    "test": "esbuild src/engine/mobile-toolbar.ts --bundle --format=cjs --outfile=test/.engine.cjs --log-level=warning && node test/smoke.cjs"
+    "test": "esbuild src/engine/mobile-toolbar.ts --bundle --format=cjs --outfile=test/.engine.cjs --log-level=warning && esbuild src/index.ts --bundle --format=cjs --external:siyuan --loader:.css=empty --outfile=test/.plugin.cjs --log-level=warning && node test/smoke.cjs"
   },
   "keywords": [
     "siyuan",

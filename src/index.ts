@@ -65,7 +65,7 @@ export default class MobileToolbarPlugin extends Plugin {
         //    调大会把工具条压扁且不出现横向滑动，与本插件的约定不符。
         const maxIcons = 9;
         let custom: IButtonConfig[] = null;
-        let settingsEntry = MobileToolbar.defaultSettingsEntry();
+        let settingsEntry = false;
         let migratedVersion = 0;
         let insertDiagnostics = false;
         let perfDiagnostics = false;
@@ -93,14 +93,13 @@ export default class MobileToolbarPlugin extends Plugin {
             insertDiagnostics = false;
             perfDiagnostics = false;
         }
-        /* 1.1 配置决策统一交给引擎（纯函数，可测）：
-             · 没存过      → 默认布局（DEFAULT_LAYOUT）
-             · 存过空数组  → 保持空工具条，不生成默认按钮
-             · 存过配置    → 原样使用，只做「只补不覆盖」的兼容迁移，且带版本号只跑一次 */
-        const plan: any = MobileToolbar.planConfigLoad
-            ? MobileToolbar.planConfigLoad(custom, migratedVersion)
-            : { buttons: custom || MobileToolbar.defaultButtons(), migrated: "", persist: false };
+        /* 配置决策统一交给引擎（纯函数）：
+             · 没存过      → 默认布局
+             · 存过空数组  → 保持空工具条
+             · 存过配置    → 原样使用，只做「只补不覆盖」的兼容迁移（带版本号，只跑一次） */
+        const plan = MobileToolbar.planConfigLoad(custom, migratedVersion);
         custom = plan.buttons as IButtonConfig[];
+        if (plan.settingsEntry !== null) settingsEntry = plan.settingsEntry;
         if (plan.persist) {
             this.saveData("config", {
                 [STORAGE_KEY]: custom,

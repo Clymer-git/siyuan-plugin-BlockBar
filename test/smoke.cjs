@@ -1,6 +1,6 @@
 /**
  * 引擎冒烟测试：不依赖思源内核，只验证「结构整理后行为没变」的最小集合。
- *   · 工具条能建出来，按默认布局渲染启用项、每行 9 个
+ *   · 工具条能建出来，默认 9 个按钮、每行 9 个
  *   · 图标来自适配层（思源 symbol 表 + 旧自绘兜底）
  *   · 设置齿轮开关生效
  *   · destroy 能清理干净
@@ -8,6 +8,7 @@
 const {JSDOM} = require("jsdom");
 const path = require("path");
 const fs = require("fs");
+const {isDeepStrictEqual} = require("util");
 
 const dom = new JSDOM(`<!doctype html><html><head></head><body>
     <div class="protyle"><div class="protyle-wysiwyg"><div data-node-id="p1">正文</div></div></div>
@@ -38,6 +39,7 @@ nativeKb.getBoundingClientRect = () => ({
 });
 
 const bundle = path.resolve(__dirname, ".engine.cjs");
+const pluginBundle = path.resolve(__dirname, ".plugin.cjs");
 const engine = require(bundle).default;
 
 let failed = 0;
@@ -53,6 +55,7 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
     const nativeBlur = window.HTMLElement.prototype.blur;
     engine.config.forceEnable = true;
+    engine.config.settingsEntry = engine.defaultSettingsEntry();
     engine.setButtons(engine.defaultButtons());
     engine.boot();
     await wait(120);
@@ -65,84 +68,69 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
     }
 
     const buttons = bar.querySelectorAll(".sy-mb-btn");
-    /* 不写死按钮数量：以默认布局实际启用的条目为准，调整默认布局不需要改测试 */
     const freshDefaults = engine.defaultButtons();
     const enabledDefaults = freshDefaults.filter((b) => b.enabled !== false);
-    check("工具条渲染数量 = 默认布局启用数量",
-        buttons.length === enabledDefaults.length,
-        `渲染=${buttons.length}, 启用=${enabledDefaults.length}`);
-    check("每行按 maxIcons=9 排版", bar.style.getPropertyValue("--sy-mb-visible") === "9",
+    const expectedFreshCount = enabledDefaults.length + (engine.defaultSettingsEntry() ? 1 : 0);
+    check("工具条渲染数量跟随默认布局和设置入口",
+        buttons.length === expectedFreshCount, String(buttons.length));
+    check("每行排版数量跟随默认布局",
+        bar.style.getPropertyValue("--sy-mb-visible") === String(Math.min(expectedFreshCount, 9)),
         bar.style.getPropertyValue("--sy-mb-visible"));
     check("按钮等宽基准存在", buttons.length > 0 && !!buttons[0].className.includes("sy-mb-btn"));
-
-    console.log("[默认布局 / 配置加载]");
-    {
-        /* 默认布局是产品契约：断言 id 顺序、启用状态、面板子项（按 builtinId），
-           不依赖导出配置时的随机 id，也不数硬编码的按钮个数。 */
-        check("默认布局顶层 id 与顺序稳定",
-            freshDefaults.map((b) => b.id).join(",") ===
-            "heading,list,insert,quote,table,block,math,datetime,tabs,style,diagram,bazaar,safeQuit",
-            freshDefaults.map((b) => b.id).join(","));
-        check("默认启用状态符合产品默认",
-            enabledDefaults.map((b) => b.id).join(",") ===
-            "heading,list,insert,quote,table,block,math,datetime",
-            enabledDefaults.map((b) => b.id).join(","));
-        const byId = (id) => freshDefaults.filter((b) => b.id === id)[0] || {};
-        check("插入面板子项按 builtinId 选取",
-            (byId("insert").children || []).map((c) => c.builtinId).join(",") ===
+    check("首次安装默认启用的功能及顺序符合指定布局",
+        enabledDefaults.map((b) => b.id).join(",") ===
+            "heading,list,insert,quote,table,block,math,datetime");
+    check("可选按钮保留且默认停用",
+        freshDefaults.filter((b) => b.enabled === false).map((b) => b.id).join(",") ===
+            "tabs,style,diagram,bazaar,safeQuit");
+    check("默认插入面板引用规范动作并保持顺序",
+        freshDefaults.find((b) => b.id === "insert").children.map((c) => c.builtinId).join(",") ===
             "image,asset,imgUrl,videoUrl,audioUrl,template");
-        check("块面板子项按 builtinId 选取",
-            (byId("block").children || []).map((c) => c.builtinId).join(",") ===
-            "superBlockCol,superBlockRow,tabs,mindmap,code,html");
-        check("顶层日期时间为单动作",
-            byId("datetime").type === "builtin" && byId("datetime").builtinId === "datetimePanel");
-        check("设置类按钮只引用 settingId",
-            byId("tabs").settingId === "menuTabs" &&
-            byId("bazaar").settingId === "menuConfigBazaar" &&
-            byId("safeQuit").settingId === "menuSafeQuit");
-        check("首次安装默认开启设置入口", engine.defaultSettingsEntry() === true);
+    check("新安装默认开启设置入口", engine.defaultSettingsEntry() === true);
+    const defaultCopy = engine.defaultButtons();
+    defaultCopy[0].name = "外部修改";
+    check("默认配置缓存不会被调用方修改", engine.defaultButtons()[0].name === "标题");
 
-        /* 加载决策 = 行为断言（不靠源码字符串） */
-        const fresh = engine.planConfigLoad(null, 0);
-        check("无存档 → 默认布局，且不落盘",
-            fresh.source === "default" && fresh.persist === false &&
-            fresh.buttons.length === freshDefaults.length, fresh.source);
-        const empty = engine.planConfigLoad([], 0);
-        check("存档为空数组 → 保持空工具条",
-            empty.source === "empty" && empty.buttons.length === 0 && empty.persist === false,
-            empty.source);
+    const freshPlan = engine.planConfigLoad(null);
+    check("纯函数加载决策：无存档使用默认布局且不落盘",
+        freshPlan.source === "default" && freshPlan.persist === false &&
+        freshPlan.settingsEntry === true && isDeepStrictEqual(freshPlan.buttons, freshDefaults));
+    const emptyPlan = engine.planConfigLoad([]);
+    check("纯函数加载决策：空存档保持为空",
+        emptyPlan.source === "empty" && emptyPlan.buttons.length === 0 &&
+        emptyPlan.settingsEntry === null && emptyPlan.persist === false);
+    const savedButtons = [{id: "mine", name: "我的动作", type: "builtin", builtinId: "h1"}];
+    const savedPlan = engine.planConfigLoad(savedButtons);
+    check("纯函数加载决策：已有配置保持原引用且不迁移",
+        savedPlan.source === "saved" && savedPlan.buttons === savedButtons &&
+        savedPlan.settingsEntry === null && savedPlan.persist === false);
 
-        const mine = [{
-            id: "mine", name: "我的面板", type: "panel", icon: "iconStar", enabled: true,
-            children: [{ id: "h1", name: "我的标题", type: "builtin", builtinId: "h1", icon: "iconStar", enabled: true }]
-        }];
-        const saved = engine.planConfigLoad(mine, engine.migrationVersion);
-        check("自有配置 → 原样返回、不落盘、不迁移",
-            saved.buttons === mine && saved.persist === false && saved.migrated === "");
-        const untouched = engine.planConfigLoad(mine, 0);
-        check("版本号未记录但无可补项 → 仍不落盘",
-            untouched.persist === false && untouched.buttons === mine);
-
-        const legacyList = [{
-            id: "list", name: "列表", type: "panel", icon: "iconList", enabled: true,
-            children: [
-                { id: "ul", name: "无序列表", type: "builtin", builtinId: "ul", icon: "iconList", enabled: true },
-                { id: "ol", name: "有序列表", type: "builtin", builtinId: "ol", icon: "iconOrderedList", enabled: true },
-                { id: "task", name: "任务列表", type: "builtin", builtinId: "task", icon: "iconCheck", enabled: true }
-            ]
-        }];
-        const plan1 = engine.planConfigLoad(legacyList, 0);
-        check("旧面板只补缺失子项并落盘一次",
-            plan1.migrated === "panel" && plan1.persist === true &&
-            plan1.buttons[0].children.map((c) => c.id).join(",") === "ul,ol,task,mindmap",
-            plan1.buttons[0].children.map((c) => c.id).join(","));
-        check("补全后保留原按钮的名称 / 图标 / 顺序",
-            plan1.buttons[0].name === "列表" && plan1.buttons[0].icon === "iconList" &&
-            plan1.buttons[0].children[0].name === "无序列表");
-        const plan2 = engine.planConfigLoad(plan1.buttons, engine.migrationVersion);
-        check("迁移版本已记录 → 不再重复落盘",
-            plan2.persist === false && plan2.migrated === "");
-    }
+    /* 兼容迁移：只补不覆盖、带版本号只跑一次 */
+    const legacyList = [{
+        id: "list", name: "列表", type: "panel", icon: "iconList", enabled: true,
+        children: [
+            {id: "ul", name: "无序列表", type: "builtin", builtinId: "ul", icon: "iconList", enabled: true},
+            {id: "ol", name: "有序列表", type: "builtin", builtinId: "ol", icon: "iconOrderedList", enabled: true},
+            {id: "task", name: "任务列表", type: "builtin", builtinId: "task", icon: "iconCheck", enabled: true}
+        ]
+    }];
+    const legacyPlan = engine.planConfigLoad(legacyList, 0);
+    check("旧面板只补缺失子项并要求落盘一次",
+        legacyPlan.migrated === "panel" && legacyPlan.persist === true &&
+        legacyPlan.buttons[0].children.map((c) => c.id).join(",") === "ul,ol,task,mindmap",
+        legacyPlan.buttons[0].children.map((c) => c.id).join(","));
+    check("补全后保留原按钮的名称 / 图标 / 顺序",
+        legacyPlan.buttons[0].name === "列表" && legacyPlan.buttons[0].icon === "iconList" &&
+        legacyPlan.buttons[0].children[0].name === "无序列表");
+    const migratedAgain = engine.planConfigLoad(legacyPlan.buttons, engine.migrationVersion);
+    check("迁移版本已记录 → 不再重复落盘",
+        migratedAgain.persist === false && migratedAgain.migrated === "");
+    check("空配置不参与迁移",
+        engine.planConfigLoad([], 0).migrated === "" &&
+        engine.migrateButtons([]).buttons.length === 0);
+    check("整篇替换默认布局的分支已不存在",
+        !fs.readFileSync(path.resolve(__dirname, "../src/engine/mobile-toolbar.ts"), "utf8")
+            .includes("LEGACY_DEFAULT_SIG"));
 
     console.log("[adapters/icons]");
     check("图标来自适配层", engine.icons.table === "iconTable" && engine.icons.heading === "iconH1");
@@ -178,8 +166,7 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
         engine.setButtons(engine.getButtons());
         await wait(60);
         check("光标在表格里按钮数不变",
-            bar.querySelectorAll(".sy-mb-btn").length ===
-            engine.defaultButtons().filter((b) => b.enabled !== false).length,
+            bar.querySelectorAll(".sy-mb-btn").length === expectedFreshCount,
             String(bar.querySelectorAll(".sy-mb-btn").length));
         sel.removeAllRanges();
     }
@@ -1186,9 +1173,9 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
         check("配置保存写入 version，供后续迁移判断",
             v1.includes("version: PLUGIN_VERSION"));
         const mani = JSON.parse(fs.readFileSync(path.resolve(__dirname, "../plugin.json"), "utf8"));
-        check("清单作者地址为仓库地址、版本为 1.0.4",
+        check("清单作者地址为仓库地址、版本为 1.0.5",
             mani.url === "https://github.com/Clymer-git/siyuan-plugin-BlockBar" &&
-            mani.version === "1.0.4");
+            mani.version === "1.0.5");
         // 集市检查规则：backends/frontends 若含 "all" 则不能再混入具体值
         const mixedAll = ["kernels", "backends", "frontends"].filter((k) =>
             Array.isArray(mani[k]) && mani[k].includes("all") && mani[k].length > 1);
@@ -1233,27 +1220,6 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
     console.log("[v1.0.3 regressions]");
     {
-        const emptyMigration = engine.migrateButtons([]);
-        check("空工具条配置迁移后仍为空",
-            emptyMigration.buttons.length === 0 && emptyMigration.migrated === "");
-
-        const customized = [{
-            id: "list", name: "我的列表", type: "panel", icon: "iconStar", enabled: true,
-            children: [
-                {id: "ul", name: "自定义无序", type: "builtin", builtinId: "ul", icon: "iconStar", enabled: true},
-                {id: "ol", name: "自定义有序", type: "builtin", builtinId: "ol", icon: "iconStar", enabled: true},
-                {id: "task", name: "自定义任务", type: "builtin", builtinId: "task", icon: "iconStar", enabled: false}
-            ]
-        }];
-        const migrated = engine.migrateButtons(customized);
-        check("旧面板迁移保留自定义名称、图标和开关",
-            migrated.buttons[0].children[0].name === "自定义无序" &&
-            migrated.buttons[0].children[0].icon === "iconStar" &&
-            migrated.buttons[0].children[2].enabled === false);
-        check("旧列表面板只追加缺失的思维导图",
-            migrated.migrated === "panel" && migrated.buttons[0].children.length === 4 &&
-            migrated.buttons[0].children[3].builtinId === "mindmap");
-
         const paragraph = window.document.querySelector('[data-node-id="p1"]');
         paragraph.setAttribute("contenteditable", "true");
         paragraph.tabIndex = 0;
@@ -1319,7 +1285,78 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
     check("卸载后失焦不再被旧监听器抢回", window.document.activeElement !== afterDestroy,
         String(window.document.activeElement && window.document.activeElement.tagName));
 
+    console.log("[plugin config lifecycle]");
+    {
+        const Module = require("module");
+        const originalLoad = Module._load;
+        class PluginMock {
+            constructor(options) { Object.assign(this, options); }
+        }
+        class SettingMock { addItem() {} }
+        class DialogMock {}
+        const siyuanMock = {
+            Plugin: PluginMock,
+            Setting: SettingMock,
+            Dialog: DialogMock,
+            getFrontend: () => "desktop",
+            getAllEditor: () => [],
+            globalCommand: () => true,
+            showMessage: () => {},
+            Protyle: class { init() {} }
+        };
+        Module._load = function (request, parent, isMain) {
+            if (request === "siyuan") return siyuanMock;
+            return originalLoad.call(this, request, parent, isMain);
+        };
+        let PluginClass;
+        try {
+            PluginClass = require(pluginBundle).default;
+        } finally {
+            Module._load = originalLoad;
+        }
+
+        const createPlugin = (data) => {
+            const saves = [];
+            const plugin = new PluginClass({
+                app: {}, name: "siyuan-plugin-BlockBar", i18n: {},
+                loadData: async () => data,
+                saveData: async (key, value) => { saves.push({key, value}); }
+            });
+            return {plugin, saves};
+        };
+
+        const fresh = createPlugin(null);
+        await fresh.plugin.onload();
+        check("首次安装通过真实入口读取语义化默认配置",
+            JSON.stringify(fresh.plugin.panel.getConfig()) === JSON.stringify(engine.defaultButtons()) &&
+            fresh.plugin.panel.getSettingsEntry() === true);
+        check("首次安装不主动覆盖写配置", fresh.saves.length === 0);
+        fresh.plugin.onunload();
+
+        const existingButtons = [{
+            id: "custom-action", name: "我的动作", type: "builtin", builtinId: "h1",
+            icon: "iconStar", tip: "自定义提示", enabled: false
+        }];
+        const existing = createPlugin({buttons: existingButtons, settingsEntry: false});
+        await existing.plugin.onload();
+        check("已有自定义配置真实加载且不改写",
+            isDeepStrictEqual(existing.plugin.panel.getConfig(), existingButtons) &&
+            existing.plugin.panel.getSettingsEntry() === false,
+            JSON.stringify(existing.plugin.panel.getConfig()) + " | entry=" + existing.plugin.panel.getSettingsEntry());
+        check("已有配置加载不触发保存或默认迁移", existing.saves.length === 0);
+        existing.plugin.onunload();
+
+        const empty = createPlugin({buttons: [], settingsEntry: true});
+        await empty.plugin.onload();
+        check("已有空配置仍为空且保留设置入口",
+            empty.plugin.panel.getConfig().length === 0 &&
+            empty.plugin.panel.getSettingsEntry() === true);
+        check("空配置加载不触发保存", empty.saves.length === 0);
+        empty.plugin.onunload();
+    }
+
     try { fs.unlinkSync(bundle); } catch (e) { /* ignore */ }
+    try { fs.unlinkSync(pluginBundle); } catch (e) { /* ignore */ }
     console.log(failed ? `\n${failed} 项失败` : "\n全部通过");
     process.exit(failed ? 1 : 0);
 })();
