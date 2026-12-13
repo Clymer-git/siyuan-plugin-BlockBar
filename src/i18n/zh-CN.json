@@ -22,7 +22,7 @@
   "disabled": "已禁用",
   "type": "按钮类型",
   "saved": "按钮配置已保存并生效",
-  "migrated": "工具条已升级为覆盖思源「块功能面板」的新默认按钮",
+  "migrated": "已为旧配置补全新增的面板项（未改动你的顺序与命名）",
   "saveFailed": "按钮配置保存失败：",
   "addButton": "添加按钮",
   "moreSettings": "更多设置",

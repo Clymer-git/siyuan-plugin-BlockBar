@@ -65,7 +65,8 @@ export default class MobileToolbarPlugin extends Plugin {
         //    调大会把工具条压扁且不出现横向滑动，与本插件的约定不符。
         const maxIcons = 9;
         let custom: IButtonConfig[] = null;
-        let settingsEntry = false;
+        let settingsEntry = MobileToolbar.defaultSettingsEntry();
+        let migratedVersion = 0;
         let insertDiagnostics = false;
         let perfDiagnostics = false;
         let prevVersion = "";
@@ -80,6 +81,7 @@ export default class MobileToolbarPlugin extends Plugin {
                 insertDiagnostics = data.insertDiagnostics === true;
                 perfDiagnostics = data.perfDiagnostics === true;
                 prevVersion = typeof data.version === "string" ? data.version : "";
+                migratedVersion = Number(data.migrated) || 0;
             }
         } catch (e) {
             console.warn(`[${this.name}] load buttons config failed:`, e);
@@ -91,27 +93,29 @@ export default class MobileToolbarPlugin extends Plugin {
             insertDiagnostics = false;
             perfDiagnostics = false;
         }
-        if (!custom) {
-            custom = MobileToolbar.defaultButtons() as IButtonConfig[];
-        } else {
-            // 1.1 旧版配置 → 新默认的平滑迁移。
-            //     仅当存下来的按钮与旧默认九按钮完全一致（用户从没动过）时，
-            //     才换成覆盖「块功能面板」的新九面板；用户自定义过就只补全内置面板子项。
-            //     迁移结果落盘一次，之后指纹不再匹配，不会反复触发。
-            const migrated = (MobileToolbar as any).migrateButtons
-                ? (MobileToolbar as any).migrateButtons(custom)
-                : null;
-            if (migrated && migrated.migrated) {
-                custom = migrated.buttons as IButtonConfig[];
-                this.saveData("config", { [STORAGE_KEY]: custom, maxIcons: maxIcons })
-                    .then(() => {
-                        showMessage(this.t("migrated",
-                            "工具条已升级为覆盖思源「块功能面板」的新默认按钮"), 5000);
-                    })
-                    .catch((e: any) => {
-                        console.warn(`[${this.name}] persist migrated buttons failed:`, e);
-                    });
-            }
+        /* 1.1 配置决策统一交给引擎（纯函数，可测）：
+             · 没存过      → 默认布局（DEFAULT_LAYOUT）
+             · 存过空数组  → 保持空工具条，不生成默认按钮
+             · 存过配置    → 原样使用，只做「只补不覆盖」的兼容迁移，且带版本号只跑一次 */
+        const plan: any = MobileToolbar.planConfigLoad
+            ? MobileToolbar.planConfigLoad(custom, migratedVersion)
+            : { buttons: custom || MobileToolbar.defaultButtons(), migrated: "", persist: false };
+        custom = plan.buttons as IButtonConfig[];
+        if (plan.persist) {
+            this.saveData("config", {
+                [STORAGE_KEY]: custom,
+                maxIcons: maxIcons,
+                settingsEntry: settingsEntry,
+                insertDiagnostics: insertDiagnostics,
+                perfDiagnostics: perfDiagnostics,
+                version: PLUGIN_VERSION,
+                migrated: MobileToolbar.migrationVersion
+            }).then(() => {
+                showMessage(this.t("migrated",
+                    "已为旧配置补全新增的面板项（未改动你的顺序与命名）"), 5000);
+            }).catch((e: any) => {
+                console.warn("[" + this.name + "] persist migrated buttons failed:", e);
+            });
         }
 
         InsertDiagnostics.setEnabled(insertDiagnostics);
@@ -268,7 +272,8 @@ export default class MobileToolbarPlugin extends Plugin {
             settingsEntry: settingsEntry,
             insertDiagnostics: InsertDiagnostics.isEnabled(),
             perfDiagnostics: InsertDiagnostics.perf.isEnabled(),
-            version: PLUGIN_VERSION
+            version: PLUGIN_VERSION,
+            migrated: MobileToolbar.migrationVersion
         }).then(() => {
             showMessage(this.t("saved", "按钮配置已保存并生效"));
         }).catch((e: any) => {

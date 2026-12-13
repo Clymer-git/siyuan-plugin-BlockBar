@@ -22,7 +22,7 @@
   "disabled": "disabled",
   "type": "Button type",
   "saved": "Button config saved and applied",
-  "migrated": "Toolbar upgraded to the new defaults covering SiYuan's block menu",
+  "migrated": "Added missing panel items to your toolbar (order and names untouched)",
   "saveFailed": "Failed to save button config: ",
   "addButton": "Add button",
   "moreSettings": "More settings",

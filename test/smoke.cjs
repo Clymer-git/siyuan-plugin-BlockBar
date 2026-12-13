@@ -1,6 +1,6 @@
 /**
  * 引擎冒烟测试：不依赖思源内核，只验证「结构整理后行为没变」的最小集合。
- *   · 工具条能建出来，默认 9 个按钮、每行 9 个
+ *   · 工具条能建出来，按默认布局渲染启用项、每行 9 个
  *   · 图标来自适配层（思源 symbol 表 + 旧自绘兜底）
  *   · 设置齿轮开关生效
  *   · destroy 能清理干净
@@ -65,18 +65,84 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
     }
 
     const buttons = bar.querySelectorAll(".sy-mb-btn");
-    check("默认 9 个按钮", buttons.length === 9, String(buttons.length));
-    check("每行 9 个", bar.style.getPropertyValue("--sy-mb-visible") === "9",
+    /* 不写死按钮数量：以默认布局实际启用的条目为准，调整默认布局不需要改测试 */
+    const freshDefaults = engine.defaultButtons();
+    const enabledDefaults = freshDefaults.filter((b) => b.enabled !== false);
+    check("工具条渲染数量 = 默认布局启用数量",
+        buttons.length === enabledDefaults.length,
+        `渲染=${buttons.length}, 启用=${enabledDefaults.length}`);
+    check("每行按 maxIcons=9 排版", bar.style.getPropertyValue("--sy-mb-visible") === "9",
         bar.style.getPropertyValue("--sy-mb-visible"));
     check("按钮等宽基准存在", buttons.length > 0 && !!buttons[0].className.includes("sy-mb-btn"));
-    const freshDefaults = engine.defaultButtons();
-    check("首次安装默认 9 个面板且全部启用",
-        freshDefaults.length === 9 && freshDefaults.every((b) => b.enabled !== false),
-        `total=${freshDefaults.length}`);
-    check("默认插入面板取自 PANEL_PRESETS（canonical id，无随机 id）",
-        freshDefaults[2].id === "insert" &&
-        freshDefaults[2].children.map((c) => c.id).join(",") ===
-            "template,widget,assets,ref,embed,ai,database,subDoc,image,photo,asset,iframe,imgUrl,videoUrl,audioUrl,emoji,date,time,datetimePanel");
+
+    console.log("[默认布局 / 配置加载]");
+    {
+        /* 默认布局是产品契约：断言 id 顺序、启用状态、面板子项（按 builtinId），
+           不依赖导出配置时的随机 id，也不数硬编码的按钮个数。 */
+        check("默认布局顶层 id 与顺序稳定",
+            freshDefaults.map((b) => b.id).join(",") ===
+            "heading,list,insert,quote,table,block,math,datetime,tabs,style,diagram,bazaar,safeQuit",
+            freshDefaults.map((b) => b.id).join(","));
+        check("默认启用状态符合产品默认",
+            enabledDefaults.map((b) => b.id).join(",") ===
+            "heading,list,insert,quote,table,block,math,datetime",
+            enabledDefaults.map((b) => b.id).join(","));
+        const byId = (id) => freshDefaults.filter((b) => b.id === id)[0] || {};
+        check("插入面板子项按 builtinId 选取",
+            (byId("insert").children || []).map((c) => c.builtinId).join(",") ===
+            "image,asset,imgUrl,videoUrl,audioUrl,template");
+        check("块面板子项按 builtinId 选取",
+            (byId("block").children || []).map((c) => c.builtinId).join(",") ===
+            "superBlockCol,superBlockRow,tabs,mindmap,code,html");
+        check("顶层日期时间为单动作",
+            byId("datetime").type === "builtin" && byId("datetime").builtinId === "datetimePanel");
+        check("设置类按钮只引用 settingId",
+            byId("tabs").settingId === "menuTabs" &&
+            byId("bazaar").settingId === "menuConfigBazaar" &&
+            byId("safeQuit").settingId === "menuSafeQuit");
+        check("首次安装默认开启设置入口", engine.defaultSettingsEntry() === true);
+
+        /* 加载决策 = 行为断言（不靠源码字符串） */
+        const fresh = engine.planConfigLoad(null, 0);
+        check("无存档 → 默认布局，且不落盘",
+            fresh.source === "default" && fresh.persist === false &&
+            fresh.buttons.length === freshDefaults.length, fresh.source);
+        const empty = engine.planConfigLoad([], 0);
+        check("存档为空数组 → 保持空工具条",
+            empty.source === "empty" && empty.buttons.length === 0 && empty.persist === false,
+            empty.source);
+
+        const mine = [{
+            id: "mine", name: "我的面板", type: "panel", icon: "iconStar", enabled: true,
+            children: [{ id: "h1", name: "我的标题", type: "builtin", builtinId: "h1", icon: "iconStar", enabled: true }]
+        }];
+        const saved = engine.planConfigLoad(mine, engine.migrationVersion);
+        check("自有配置 → 原样返回、不落盘、不迁移",
+            saved.buttons === mine && saved.persist === false && saved.migrated === "");
+        const untouched = engine.planConfigLoad(mine, 0);
+        check("版本号未记录但无可补项 → 仍不落盘",
+            untouched.persist === false && untouched.buttons === mine);
+
+        const legacyList = [{
+            id: "list", name: "列表", type: "panel", icon: "iconList", enabled: true,
+            children: [
+                { id: "ul", name: "无序列表", type: "builtin", builtinId: "ul", icon: "iconList", enabled: true },
+                { id: "ol", name: "有序列表", type: "builtin", builtinId: "ol", icon: "iconOrderedList", enabled: true },
+                { id: "task", name: "任务列表", type: "builtin", builtinId: "task", icon: "iconCheck", enabled: true }
+            ]
+        }];
+        const plan1 = engine.planConfigLoad(legacyList, 0);
+        check("旧面板只补缺失子项并落盘一次",
+            plan1.migrated === "panel" && plan1.persist === true &&
+            plan1.buttons[0].children.map((c) => c.id).join(",") === "ul,ol,task,mindmap",
+            plan1.buttons[0].children.map((c) => c.id).join(","));
+        check("补全后保留原按钮的名称 / 图标 / 顺序",
+            plan1.buttons[0].name === "列表" && plan1.buttons[0].icon === "iconList" &&
+            plan1.buttons[0].children[0].name === "无序列表");
+        const plan2 = engine.planConfigLoad(plan1.buttons, engine.migrationVersion);
+        check("迁移版本已记录 → 不再重复落盘",
+            plan2.persist === false && plan2.migrated === "");
+    }
 
     console.log("[adapters/icons]");
     check("图标来自适配层", engine.icons.table === "iconTable" && engine.icons.heading === "iconH1");
@@ -111,7 +177,9 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
         sel.addRange(range);
         engine.setButtons(engine.getButtons());
         await wait(60);
-        check("光标在表格里按钮数不变", bar.querySelectorAll(".sy-mb-btn").length === 9,
+        check("光标在表格里按钮数不变",
+            bar.querySelectorAll(".sy-mb-btn").length ===
+            engine.defaultButtons().filter((b) => b.enabled !== false).length,
             String(bar.querySelectorAll(".sy-mb-btn").length));
         sel.removeAllRanges();
     }
@@ -1118,9 +1186,9 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
         check("配置保存写入 version，供后续迁移判断",
             v1.includes("version: PLUGIN_VERSION"));
         const mani = JSON.parse(fs.readFileSync(path.resolve(__dirname, "../plugin.json"), "utf8"));
-        check("清单作者地址为仓库地址、版本为 1.0.3",
+        check("清单作者地址为仓库地址、版本为 1.0.4",
             mani.url === "https://github.com/Clymer-git/siyuan-plugin-BlockBar" &&
-            mani.version === "1.0.3");
+            mani.version === "1.0.4");
         // 集市检查规则：backends/frontends 若含 "all" 则不能再混入具体值
         const mixedAll = ["kernels", "backends", "frontends"].filter((k) =>
             Array.isArray(mani[k]) && mani[k].includes("all") && mani[k].length > 1);
@@ -1226,10 +1294,6 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
             !settingsSource.includes("this.jsonEl.classList.remove") &&
             settingsSource.includes("private showConfigFallback(text: string)") &&
             settingsSource.includes("this.jsonEl.readOnly = true"));
-        const entrySource = fs.readFileSync(path.resolve(__dirname, "../src/index.ts"), "utf8");
-        check("已有配置加载路径仍执行旧默认迁移（保留原有升级体验）",
-            entrySource.includes("(MobileToolbar as any).migrateButtons") &&
-            entrySource.includes("migrated.migrated"));
     }
 
     console.log("[settings entry]");
